@@ -90,8 +90,9 @@ list() {
   fi
   seen=
   installed=$(command -v j3c 2>/dev/null) || installed=
-  if [ -n "$installed" ]; then try "$installed"; try "$(dirname "$installed")/j3c.prev"; fi
-  for d in "$@"; do try "$d/j3c"; try "$d/j3c.prev"; done
+  # j3c.prev.exe: the name build.sh keeps on Windows
+  if [ -n "$installed" ]; then try "$installed"; try "$(dirname "$installed")/j3c.prev"; try "$(dirname "$installed")/j3c.prev.exe"; fi
+  for d in "$@"; do try "$d/j3c"; try "$d/j3c.prev"; try "$d/j3c.prev.exe"; done
 }
 
 case "${1:-}" in
