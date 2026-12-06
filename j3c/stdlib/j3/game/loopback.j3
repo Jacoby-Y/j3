@@ -3,12 +3,18 @@
 /// delivering interleaved PCM through a non-blocking `tryRead` (suitable for piping to ffmpeg).
 /// Automatically handles default output device changes and injects silence at the stream's
 /// real-time cadence when nothing is playing so audio stays in sync with video.
-/// On Linux and other non-Windows targets: `start` returns `Option.None` (not implemented;
-/// on Linux, capture from the PulseAudio/PipeWire monitor source instead).
+/// On Linux: dynamically loads `libpulse-simple.so.0` (PulseAudio / PipeWire `pipewire-pulse`)
+/// and records from `@DEFAULT_MONITOR@` on a background thread (48 kHz stereo `F32`), following
+/// default sink changes and delivering continuous PCM including silence.
+/// Returns `Option.None` when no audio server is available, under `SDL_AUDIODRIVER=dummy`,
+/// or on macOS/Android/Web.
 
 module j3.game.loopback;
 
 use j3.option.Option;
+use j3.sys;
+use j3.thread;
+use j3.thread.{ Cond, Mutex, Thread };
 
 /// PCM sample format reported by `Loopback`.
 pub enum SampleFormat {
@@ -17,6 +23,14 @@ pub enum SampleFormat {
     /// Signed 16-bit integer (`s16le` in ffmpeg).
     S16,
 }
+
+const RING_CAP: int = 2097152; // 2 MiB (~5.4s of 48kHz stereo f32)
+const PA_STREAM_RECORD: i32 = 2;
+const PA_SAMPLE_FLOAT32LE: i32 = 5;
+const PA_RATE: int = 48000;
+const PA_CHANNELS: int = 2;
+const PA_FRAME_BYTES: int = 8; // 2 channels * 4 bytes (F32)
+const PA_CHUNK_BYTES: int = 3840; // 10 ms at 48 kHz stereo F32
 
 /// Active desktop audio loopback capture stream, from `start`.
 pub struct Loopback {
@@ -35,19 +49,268 @@ pub struct Loopback {
     /// Returns the number of bytes copied (always a multiple of `channels * bytesPerSample`),
     /// or 0 when no samples are ready yet or the stream is closed.
     fn tryRead(this: &Loopback, out: []u8): int {
-        return 0;
+        if this.state as int == 0 || out.len == 0 {
+            return 0;
+        }
+        let s = this.state as &State;
+        let fb = s.frameBytes;
+        if fb <= 0 {
+            return 0;
+        }
+        let maxBytes = (out.len / fb) * fb;
+        if maxBytes <= 0 {
+            return 0;
+        }
+        s.mu.lock();
+        let cap = (s.cap / fb) * fb;
+        let avail = (s.count / fb) * fb;
+        let take = if avail < maxBytes { avail } else { maxBytes };
+        if take > 0 && cap > 0 {
+            let ring: []u8 = @slice(s.ring, cap);
+            let first = cap - s.head;
+            if first > take { first = take; }
+            for i in 0..first {
+                out[i] = ring[s.head + i];
+            }
+            let rem = take - first;
+            for i in 0..rem {
+                out[first + i] = ring[i];
+            }
+            s.head = (s.head + take) % cap;
+            s.count -= take;
+        }
+        s.mu.unlock();
+        return take;
     }
 
     /// Stop the capture thread and release OS audio resources. Safe to call more than once.
     fn close(this: &Loopback) {
+        if this.state as int == 0 {
+            return;
+        }
+        let s = this.state as &State;
+        s.mu.lock();
+        s.stop = true;
+        s.mu.unlock();
+        thread.join(&s.t);
+        if s.ring as int != 0 {
+            sys.munmap(s.ring, s.cap);
+        }
+        sys.munmap(this.state, @sizeof(State));
         this.state = 0 as ptr;
+    }
+}
+
+struct PaSampleSpec {
+    format: i32;
+    rate: u32;
+    channels: u8;
+}
+
+struct PaBufferAttr {
+    maxlength: u32;
+    tlength: u32;
+    prebuf: u32;
+    minreq: u32;
+    fragsize: u32;
+}
+
+struct State {
+    mu: Mutex;
+    cv: Cond;
+    t: Thread;
+    ready: bool;
+    ok: bool;
+    stop: bool;
+    frameBytes: int;
+    ring: ptr;
+    cap: int;
+    head: int;
+    tail: int;
+    count: int;
+    fnNew: ptr;
+    fnRead: ptr;
+    fnFree: ptr;
+}
+
+fn ringPush(s: &State, src: ptr, nbytes: int) {
+    if nbytes <= 0 { return; }
+    let fb = s.frameBytes;
+    if fb <= 0 { return; }
+    let cap = (s.cap / fb) * fb;
+    if cap <= 0 { return; }
+    s.mu.lock();
+    let ring: []u8 = @slice(s.ring, cap);
+    let data = src;
+    let len = nbytes;
+    if len > cap {
+        let skip = ((len - cap) / fb) * fb;
+        data = (src as int + skip) as ptr;
+        len -= skip;
+        if len > cap { len = cap; }
+    }
+    if s.count + len > cap {
+        let drop = s.count + len - cap;
+        let dropAligned = ((drop + fb - 1) / fb) * fb;
+        if dropAligned > s.count { dropAligned = s.count; }
+        s.head = (s.head + dropAligned) % cap;
+        s.count -= dropAligned;
+    }
+    let first = cap - s.tail;
+    if first > len { first = len; }
+    let sb: []u8 = @slice(data, len);
+    for i in 0..first { ring[s.tail + i] = sb[i]; }
+    let rem = len - first;
+    for i in 0..rem { ring[i] = sb[first + i]; }
+    s.tail = (s.tail + len) % cap;
+    s.count += len;
+    s.mu.unlock();
+}
+
+fn paOpen(s: &State): ptr {
+    let paNew = s.fnNew as fn(ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr, ptr): ptr;
+    let ss = PaSampleSpec { format: PA_SAMPLE_FLOAT32LE, rate: u32(PA_RATE), channels: u8(PA_CHANNELS) };
+    let ba = PaBufferAttr {
+        maxlength: u32(0xFFFFFFFF),
+        tlength: u32(0xFFFFFFFF),
+        prebuf: u32(0xFFFFFFFF),
+        minreq: u32(0xFFFFFFFF),
+        fragsize: u32(PA_CHUNK_BYTES),
+    };
+    let err: i32 = 0;
+    return paNew(
+        0 as ptr,
+        "j3\0".ptr as ptr,
+        PA_STREAM_RECORD,
+        "@DEFAULT_MONITOR@\0".ptr as ptr,
+        "loopback\0".ptr as ptr,
+        &ss as ptr,
+        0 as ptr,
+        &ba as ptr,
+        &err as ptr,
+    );
+}
+
+fn captureLoop(arg: ptr) {
+    let s = arg as &State;
+    let pa = paOpen(s);
+    let opened = pa as int != 0;
+
+    s.mu.lock();
+    s.ok = opened;
+    s.ready = true;
+    s.cv.signal();
+    s.mu.unlock();
+
+    if !opened {
+        return;
+    }
+
+    let paRead = s.fnRead as fn(ptr, ptr, int, ptr): i32;
+    let paFree = s.fnFree as fn(ptr);
+    let buf: [3840]u8;
+    let err: i32 = 0;
+
+    while true {
+        s.mu.lock();
+        let stopping = s.stop;
+        s.mu.unlock();
+        if stopping { break; }
+
+        if pa as int == 0 {
+            pa = paOpen(s);
+            if pa as int == 0 {
+                // Keep delivering silence while waiting for the audio server to come back
+                for i in 0..PA_CHUNK_BYTES { buf[i] = 0; }
+                ringPush(s, &buf[0] as ptr, PA_CHUNK_BYTES);
+                sys.sleepMs(10);
+                continue;
+            }
+        }
+        if paRead(pa, &buf[0] as ptr, PA_CHUNK_BYTES, &err as ptr) < 0 {
+            paFree(pa);
+            pa = 0 as ptr;
+            for i in 0..PA_CHUNK_BYTES { buf[i] = 0; }
+            ringPush(s, &buf[0] as ptr, PA_CHUNK_BYTES);
+            sys.sleepMs(10);
+            continue;
+        }
+        ringPush(s, &buf[0] as ptr, PA_CHUNK_BYTES);
+    }
+
+    if pa as int != 0 {
+        paFree(pa);
     }
 }
 
 /// Start capturing desktop audio from the default output device.
 /// On Windows: opens a WASAPI loopback stream on a background thread and returns `Option.Some`
 /// with the actual `sampleRate`, `channels`, `format`, and `bytesPerSample`.
-/// On Linux and other non-Windows targets: returns `Option.None`.
+/// On Linux: opens `@DEFAULT_MONITOR@` via `libpulse-simple.so.0` (PulseAudio / PipeWire)
+/// at 48 kHz stereo `F32`. Returns `Option.None` if unavailable or headless.
 pub fn start(): Option<Loopback> {
-    return Option.None;
+    if sys.PLATFORM != sys.PLATFORM_LINUX {
+        return Option.None;
+    }
+    let drv = sys.env("SDL_AUDIODRIVER");
+    if drv == "dummy" {
+        return Option.None;
+    }
+    let so = sys.dlopen("libpulse-simple.so.0");
+    if so as int == 0 {
+        return Option.None;
+    }
+    let fnNew = sys.dlsym(so, "pa_simple_new");
+    let fnRead = sys.dlsym(so, "pa_simple_read");
+    let fnFree = sys.dlsym(so, "pa_simple_free");
+    if fnNew as int == 0 || fnRead as int == 0 || fnFree as int == 0 {
+        return Option.None;
+    }
+
+    let raw = sys.mmapAnon(@sizeof(State));
+    if raw as int == 0 {
+        return Option.None;
+    }
+    let ring = sys.mmapAnon(RING_CAP);
+    if ring as int == 0 {
+        sys.munmap(raw, @sizeof(State));
+        return Option.None;
+    }
+    let s = raw as &State;
+    s.ready = false;
+    s.ok = false;
+    s.stop = false;
+    s.frameBytes = PA_FRAME_BYTES;
+    s.ring = ring;
+    s.cap = RING_CAP;
+    s.head = 0;
+    s.tail = 0;
+    s.count = 0;
+    s.fnNew = fnNew;
+    s.fnRead = fnRead;
+    s.fnFree = fnFree;
+
+    thread.spawn(&s.t, "pa.loopback", captureLoop, raw);
+
+    s.mu.lock();
+    while !s.ready {
+        s.cv.wait(&s.mu);
+    }
+    let ok = s.ok;
+    s.mu.unlock();
+
+    if !ok {
+        thread.join(&s.t);
+        sys.munmap(ring, RING_CAP);
+        sys.munmap(raw, @sizeof(State));
+        return Option.None;
+    }
+
+    return Option.Some(Loopback {
+        sampleRate: PA_RATE,
+        channels: PA_CHANNELS,
+        format: SampleFormat.F32,
+        bytesPerSample: 4,
+        state: raw,
+    });
 }
