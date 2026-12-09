@@ -18,16 +18,23 @@ command-line flags. Each release lists its breaking changes under **Breaking**.
   `j3c run` no longer sets `SteamAppId` / `J3_STEAM_LIB`; the package's dev-build `steam.init` does.
   `j3c doc recipes steam` is the package's `examples/spacewar`.
 
+### Added
+- A struct field default may be a variant of a payload-free enum (`basis: Counter = Counter.None`),
+  in struct literals and const tables alike.
+
 ### Fixed
 - `.j3ui`: a UI with more than about 2000 distinct computed styles (easy with `class="a b{x}"`
   holes on many elements) no longer grows memory every frame. The style cache grows instead of
   being cleared when full.
+- A struct literal in a `const` (e.g. a row of a const table) now fills an unwritten field with its
+  declared default (`menu: bool = true`) instead of zero.
 
 ## [0.1.0] - 2026-11-10
 
 First public release.
 
 ### Added
+- `j3.game`: `playMusicOnce`, `fadeInMusicOnce` and `musicPlaying()` (Mix_PlayingMusic), for playlists that move to the next track when one ends.
 - Windows (`x86_64-pc-windows-gnu`) backends with the same pub API: `j3.term.pty` on ConPTY, `j3.proc` on
   `CreateProcessW` (pipes, exit codes, cwd, `PATH` + `.exe`/`.bat`/`.cmd`), `j3.io.watch` on
   `ReadDirectoryChangesW`, `j3.instance` on a named pipe, `j3.game.hotkey` on `RegisterHotKey`.

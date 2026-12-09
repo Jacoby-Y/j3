@@ -192,7 +192,8 @@ A component:
   exists inside the markup (an `{#each}` item, a `{#let}`) keeps its last handle, which the Dom calls reject. Script fns see the Dom
   as `d` (`fn focus() { d.focusNode(el); }`; a user's own `d` is a compile error). `bind:this` on a `<Component>` is a compile error
   (put it on an element inside).
-  `use:name={param}` (or `use:name`) on an element calls the script fn `fn name(node: int, param: T)` on the first build after the
+  `use:name={param}` (or `use:name`) on an element calls the script fn `fn name(node: int, param: T)`, where `node` is already a handle
+  (keep it as is; `d.handle(node)` gives it back unchanged), on the first build after the
   element's first layout (one frame after it appears, so `d.size(node)` is real), `fn name_update(node: int, param: T)` when the
   parameter changes (`T` is a number, bool or string; strings compare by bytes and one buffer per site is kept, so a string that
   changes every frame allocates nothing once it fits), and `fn name_destroy(node: int)` once the element is gone (at the end of that
@@ -238,7 +239,7 @@ A component:
   `min` `max` `step` `value` `high` `checked` `name` `placeholder` `maxlength` `disabled` `noprimary`, `bind:value` / `bind:high` / `bind:checked` / `bind:group`
   and `on:input` / `on:change` / `on:submit`; `select` takes `multiple` `value` `placeholder` `disabled` `bind:value` `on:input`;
   `option` takes `value` `disabled`; `button` takes `disabled`; `textarea` is a void tag (`<textarea bind:value={s} rows="4" />`) taking `rows` `maxlength` `placeholder` `disabled` `rich` `noprimary` `triggers` `bind:value` `bind:spans` `on:input` `on:submit` `on:trigger`; `img` takes `src` `alt` `sprite` `frame` `fps`; `svg` takes
-  `viewBox`; `path` takes `d` `fill` `stroke` `stroke-width`. Anything else is a compile error naming the accepted list.
+  `viewBox`; `path` takes `d` `fill` `stroke` `stroke-width` `stroke-dasharray` (up to 4 lengths, in path units) `stroke-dashoffset`. Anything else is a compile error naming the accepted list.
 - `<br>` (void, `<br>` or `<br/>`) forces a line break in inline content whatever `white-space` is; two in a row leave an empty line, a trailing one adds none, and static-selection copy gets a newline. It cannot go inside a text box (`<input>` and `<textarea>` take no content).
 - `<progress value={v} max={m}>` and `<meter value min max low high optimum>` are controls the runtime paints (inline-block, 160x8 by default; a `width` / `height` resizes them; no children). The element's own `background` and `border-radius` are the track (the
   built-in default is a translucent grey with a 4px radius, any rule beats it); the fill sits inside the border, rounded like the track. A progress fills `value / max` (`max` defaults to 1) with `accent-color`; with no `value` (or a negative one) it is indeterminate: a bar
