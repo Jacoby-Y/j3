@@ -20,7 +20,12 @@ pin=
 if [ "$J3_JOBS" -lt "$(nproc)" ] 2>/dev/null && taskset -c "0-$((J3_JOBS - 1))" true 2>/dev/null; then pin="taskset -c 0-$((J3_JOBS - 1))"; fi
 cd "$(dirname "$0")"
 root=$(pwd)
-command -v clang >/dev/null 2>&1 || { echo "build.sh: clang not found (j3c compiles through it; e.g. apt install clang)"; exit 1; }
+if ! command -v clang >/dev/null 2>&1 && [ -n "${LOCALAPPDATA:-}" ] && command -v cygpath >/dev/null 2>&1; then
+    # Windows (Git Bash): j3c finds the `j3c setup` llvm-mingw by itself; put the newest on PATH for this script too
+    tc=$(ls -d "$(cygpath -u "$LOCALAPPDATA")"/j3/toolchain/llvm-mingw-*/bin 2>/dev/null | sort -V | tail -n 1)
+    [ -z "$tc" ] || PATH="$tc:$PATH"
+fi
+command -v clang >/dev/null 2>&1 || { echo "build.sh: clang not found (j3c compiles through it; e.g. apt install clang, or j3c setup on Windows)"; exit 1; }
 if [ -n "${J3_BIN_DIR:-}" ]; then bin=$J3_BIN_DIR
 elif [ -d "$HOME/.bin" ]; then bin=$HOME/.bin
 else bin=$HOME/.local/bin
@@ -58,17 +63,21 @@ if [ -z "$seed" ]; then
     echo "  Last resort (needs cargo): J3_SEED=\$(j3c-bootstrap/tools/stage0.sh rust-final) ./build.sh"
     exit 1
 fi
-stage1=$root/j3c-bootstrap/target/j3c
+# Windows (Git Bash): programs end in .exe
+x=; case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) x=.exe ;; esac
+stage1=$root/j3c-bootstrap/target/j3c$x
 # Stage 2: stage 1 builds a copy under target/stage2/ (kept, so its object cache makes rebuilds fast), never
 # j3c-bootstrap in place under the running binary. A `j3c` link beside the copy keeps `@embed("../../../j3c/...")`.
 s2=$root/target/stage2
 mkdir -p "$s2/j3c-bootstrap"
 rm -rf "$s2/j3c-bootstrap/src" "$s2/j3c-bootstrap/text"
 cp -r j3c-bootstrap/j3.toml j3c-bootstrap/src j3c-bootstrap/text "$s2/j3c-bootstrap/"
+# Git Bash without symlink rights copies instead of linking: drop the last copy so the stdlib is current
+rm -rf "$s2/j3c"
 ln -sfn "$root/j3c" "$s2/j3c"
 echo "build.sh: stage 2 (built by stage 1)"
 (cd "$s2" && timeout 1800 "$stage1" build --opt 2 j3c-bootstrap)
-stage2=$s2/j3c-bootstrap/target/j3c
+stage2=$s2/j3c-bootstrap/target/j3c$x
 v1=$("$stage1" version --verbose | grep -v '^binary ')
 v2=$("$stage2" version --verbose | grep -v '^binary ')
 [ "$v1" = "$v2" ] || { printf 'build.sh: stage 1 and stage 2 disagree:\n%s\n---\n%s\n' "$v1" "$v2"; exit 1; }
@@ -78,12 +87,12 @@ if [ "${J3C_NO_INSTALL:-}" = 1 ]; then echo "build.sh: J3C_NO_INSTALL=1: built $
 mkdir -p "$bin"
 # Keep the binary being replaced: if the new one is broken, the next build still finds a seed (j3c.prev).
 kept=
-if [ -x "$bin/j3c" ] && "$bin/j3c" version >/dev/null 2>&1; then cp -p "$bin/j3c" "$bin/j3c.prev"; kept="; previous kept as j3c.prev"; fi
+if [ -x "$bin/j3c$x" ] && "$bin/j3c$x" version >/dev/null 2>&1; then cp -p "$bin/j3c$x" "$bin/j3c.prev$x"; kept="; previous kept as j3c.prev$x"; fi
 strip -o "$s2/j3c.stripped" "$stage2"
-install -m 755 "$s2/j3c.stripped" "$bin/j3c"
+install -m 755 "$s2/j3c.stripped" "$bin/j3c$x"
 rm -f "$s2/j3c.stripped"
-echo "installed $bin/j3c ($(stat -c %s "$bin/j3c") bytes$kept)"
+echo "installed $bin/j3c$x ($(stat -c %s "$bin/j3c$x") bytes$kept)"
 # Composer (tools/composer): its own program, built with the j3c just installed.
-"$bin/j3c" build tools/composer --release
-install -m 755 tools/composer/target/composer "$bin/j3c-composer"
-echo "installed $bin/j3c-composer"
+"$bin/j3c$x" build tools/composer --release
+install -m 755 tools/composer/target/composer$x "$bin/j3c-composer$x"
+echo "installed $bin/j3c-composer$x"

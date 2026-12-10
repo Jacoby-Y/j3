@@ -1,0 +1,294 @@
+// Part of j3.game (Win32 OLE `DoDragDrop` file drag source for `dragFiles`); the module doc and `use`s are in ../game.j3.
+module j3.game;
+
+struct WinDragFns {
+    oleInit: ptr;
+    doDragDrop: ptr;
+    shEnumFmt: ptr;
+    galloc: ptr;
+    gfree: ptr;
+    glock: ptr;
+    gunlock: ptr;
+    mbToWide: ptr;
+}
+
+#[singleton]
+let WDD: WinDragFns;
+#[singleton]
+let WDD_TRIED: bool = false;
+#[singleton]
+let WDD_OK: bool = false;
+#[singleton]
+let WDD_OLE_INIT: bool = false;
+
+/// Pre-built `DROPFILES` + UTF-16 double-NUL payload for the active drag.
+#[singleton]
+let WDD_BUF: [32768]u8;
+#[singleton]
+let WDD_LEN: int = 0;
+
+/// COM vtables and singleton objects (stack/static lifetime across the modal `DoDragDrop` call).
+#[singleton]
+let WDD_SRC_VTBL: [5]ptr;
+#[singleton]
+let WDD_SRC_OBJ: [1]ptr;
+#[singleton]
+let WDD_DATA_VTBL: [12]ptr;
+#[singleton]
+let WDD_DATA_OBJ: [1]ptr;
+/// `FORMATETC` for `CF_HDROP` (32 bytes on x64).
+#[singleton]
+let WDD_FMT: [32]u8;
+
+const WDD_S_OK: i32 = 0;
+const WDD_E_NOINTERFACE: i32 = -2147467262; // 0x80004002
+const WDD_E_NOTIMPL: i32 = -2147467263;     // 0x80004001
+const WDD_DV_E_FORMATETC: i32 = -2147221404; // 0x80040064
+const WDD_OLE_E_ADVISENOTSUPPORTED: i32 = -2147221501; // 0x80040003
+const WDD_DATA_S_SAMEFORMATETC: i32 = 0x00040130;
+const WDD_DRAGDROP_S_DROP: i32 = 0x00040100;
+const WDD_DRAGDROP_S_CANCEL: i32 = 0x00040101;
+const WDD_DRAGDROP_S_USEDEFAULTCURSORS: i32 = 0x00040102;
+
+fn wddGuidEq(a: ptr, b: []u8): bool {
+    let sa: []u8 = @slice(a, 16);
+    for i in 0..16 {
+        if sa[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+fn wddIsUnknown(riid: ptr): bool {
+    let g: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    return wddGuidEq(riid, g[:]);
+}
+
+fn wddIsDropSource(riid: ptr): bool {
+    let g: [16]u8 = [0x21, 0x01, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    return wddGuidEq(riid, g[:]);
+}
+
+fn wddIsDataObject(riid: ptr): bool {
+    let g: [16]u8 = [0x0E, 0x01, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    return wddGuidEq(riid, g[:]);
+}
+
+fn wddAddRef(this: ptr): u32 { return u32(1); }
+fn wddRelease(this: ptr): u32 { return u32(1); }
+
+fn wddSrcQi(this: ptr, riid: ptr, ppv: ptr): i32 {
+    let out = ppv as &int;
+    if wddIsUnknown(riid) || wddIsDropSource(riid) {
+        *out = this as int;
+        return WDD_S_OK;
+    }
+    *out = 0;
+    return WDD_E_NOINTERFACE;
+}
+
+fn wddQueryContinue(this: ptr, esc: i32, keyState: u32): i32 {
+    if esc != 0 { return WDD_DRAGDROP_S_CANCEL; }
+    // MK_LBUTTON == 1
+    if (int(keyState) & 1) == 0 { return WDD_DRAGDROP_S_DROP; }
+    return WDD_S_OK;
+}
+
+fn wddGiveFeedback(this: ptr, effect: u32): i32 {
+    return WDD_DRAGDROP_S_USEDEFAULTCURSORS;
+}
+
+fn wddDataQi(this: ptr, riid: ptr, ppv: ptr): i32 {
+    let out = ppv as &int;
+    if wddIsUnknown(riid) || wddIsDataObject(riid) {
+        *out = this as int;
+        return WDD_S_OK;
+    }
+    *out = 0;
+    return WDD_E_NOINTERFACE;
+}
+
+fn wddMatchesHdrop(pfe: ptr): bool {
+    if pfe as int == 0 { return false; }
+    let base = pfe as int;
+    let cf = *(base as ptr as &u16);
+    let aspect = *((base + 16) as ptr as &u32);
+    let lindex = *((base + 20) as ptr as &i32);
+    let tymed = *((base + 24) as ptr as &u32);
+    return cf == u16(15) && (aspect == u32(0) || aspect == u32(1)) && lindex == -1 && (int(tymed) & 1) != 0;
+}
+
+fn wddGetData(this: ptr, pfe: ptr, pmed: ptr): i32 {
+    if !wddMatchesHdrop(pfe) || WDD_LEN <= 0 {
+        return WDD_DV_E_FORMATETC;
+    }
+    let galloc = WDD.galloc as fn(u32, int): ptr;
+    let gfree = WDD.gfree as fn(ptr): ptr;
+    let glock = WDD.glock as fn(ptr): ptr;
+    let gunlock = WDD.gunlock as fn(ptr): i32;
+    // GMEM_MOVEABLE (0x0002) | GMEM_ZEROINIT (0x0040)
+    let h = galloc(u32(0x42), WDD_LEN);
+    if h as int == 0 { return WDD_DV_E_FORMATETC; }
+    let p = glock(h);
+    if p as int == 0 {
+        gfree(h);
+        return WDD_DV_E_FORMATETC;
+    }
+    let dst: []u8 = @slice(p, WDD_LEN);
+    for i in 0..WDD_LEN { dst[i] = WDD_BUF[i]; }
+    gunlock(h);
+    let m = pmed as int;
+    let mTymed = m as ptr as &u32;
+    let mHglobal = (m + 8) as ptr as &int;
+    let mUnk = (m + 16) as ptr as &int;
+    *mTymed = u32(1); // TYMED_HGLOBAL
+    *mHglobal = h as int;
+    *mUnk = 0;
+    return WDD_S_OK;
+}
+
+fn wddGetDataHere(this: ptr, pfe: ptr, pmed: ptr): i32 { return WDD_E_NOTIMPL; }
+
+fn wddQueryGetData(this: ptr, pfe: ptr): i32 {
+    return if wddMatchesHdrop(pfe) { WDD_S_OK } else { WDD_DV_E_FORMATETC };
+}
+
+fn wddGetCanonical(this: ptr, pfeIn: ptr, pfeOut: ptr): i32 {
+    if pfeOut as int != 0 {
+        let p = (pfeOut as int + 8) as ptr as &int;
+        *p = 0;
+    }
+    return WDD_DATA_S_SAMEFORMATETC;
+}
+
+fn wddSetData(this: ptr, pfe: ptr, pmed: ptr, release: i32): i32 { return WDD_E_NOTIMPL; }
+
+fn wddEnumFormatEtc(this: ptr, dir: u32, ppEnum: ptr): i32 {
+    if ppEnum as int != 0 {
+        let out = ppEnum as &int;
+        *out = 0;
+    }
+    if dir != u32(1) || WDD.shEnumFmt as int == 0 {
+        return WDD_E_NOTIMPL;
+    }
+    let shEnum = WDD.shEnumFmt as fn(u32, ptr, ptr): i32;
+    return shEnum(u32(1), &WDD_FMT[0] as ptr, ppEnum);
+}
+
+fn wddDAdvise(this: ptr, pfe: ptr, flags: u32, sink: ptr, conn: ptr): i32 { return WDD_OLE_E_ADVISENOTSUPPORTED; }
+fn wddDUnadvise(this: ptr, conn: u32): i32 { return WDD_OLE_E_ADVISENOTSUPPORTED; }
+fn wddEnumDAdvise(this: ptr, ppEnum: ptr): i32 { return WDD_OLE_E_ADVISENOTSUPPORTED; }
+
+fn winDragLoad(): bool {
+    if WDD_TRIED { return WDD_OK; }
+    WDD_TRIED = true;
+    let ole = dlopen("ole32.dll");
+    let sh = dlopen("shell32.dll");
+    let k32 = dlopen("kernel32.dll");
+    if ole as int == 0 || sh as int == 0 || k32 as int == 0 { return false; }
+    WDD.oleInit = dlsym(ole, "OleInitialize");
+    WDD.doDragDrop = dlsym(ole, "DoDragDrop");
+    WDD.shEnumFmt = dlsym(sh, "SHCreateStdEnumFmtEtc");
+    WDD.galloc = dlsym(k32, "GlobalAlloc");
+    WDD.gfree = dlsym(k32, "GlobalFree");
+    WDD.glock = dlsym(k32, "GlobalLock");
+    WDD.gunlock = dlsym(k32, "GlobalUnlock");
+    WDD.mbToWide = dlsym(k32, "MultiByteToWideChar");
+    WDD_OK = WDD.oleInit as int != 0 && WDD.doDragDrop as int != 0
+        && WDD.galloc as int != 0 && WDD.gfree as int != 0 && WDD.glock as int != 0
+        && WDD.gunlock as int != 0 && WDD.mbToWide as int != 0;
+    if WDD_OK {
+        WDD_SRC_VTBL[0] = wddSrcQi as ptr;
+        WDD_SRC_VTBL[1] = wddAddRef as ptr;
+        WDD_SRC_VTBL[2] = wddRelease as ptr;
+        WDD_SRC_VTBL[3] = wddQueryContinue as ptr;
+        WDD_SRC_VTBL[4] = wddGiveFeedback as ptr;
+        WDD_SRC_OBJ[0] = &WDD_SRC_VTBL[0] as ptr;
+
+        WDD_DATA_VTBL[0] = wddDataQi as ptr;
+        WDD_DATA_VTBL[1] = wddAddRef as ptr;
+        WDD_DATA_VTBL[2] = wddRelease as ptr;
+        WDD_DATA_VTBL[3] = wddGetData as ptr;
+        WDD_DATA_VTBL[4] = wddGetDataHere as ptr;
+        WDD_DATA_VTBL[5] = wddQueryGetData as ptr;
+        WDD_DATA_VTBL[6] = wddGetCanonical as ptr;
+        WDD_DATA_VTBL[7] = wddSetData as ptr;
+        WDD_DATA_VTBL[8] = wddEnumFormatEtc as ptr;
+        WDD_DATA_VTBL[9] = wddDAdvise as ptr;
+        WDD_DATA_VTBL[10] = wddDUnadvise as ptr;
+        WDD_DATA_VTBL[11] = wddEnumDAdvise as ptr;
+        WDD_DATA_OBJ[0] = &WDD_DATA_VTBL[0] as ptr;
+
+        for i in 0..32 { WDD_FMT[i] = 0; }
+        let fbase = &WDD_FMT[0] as int;
+        let cf = fbase as ptr as &u16;
+        let aspect = (fbase + 16) as ptr as &u32;
+        let lindex = (fbase + 20) as ptr as &i32;
+        let tymed = (fbase + 24) as ptr as &u32;
+        *cf = u16(15);      // CF_HDROP
+        *aspect = u32(1);   // DVASPECT_CONTENT
+        *lindex = -1;
+        *tymed = u32(1);    // TYMED_HGLOBAL
+    }
+    return WDD_OK;
+}
+
+fn winIsAbsPath(p: string): bool {
+    if p.len >= 3 && ((p[0] >= 65 && p[0] <= 90) || (p[0] >= 97 && p[0] <= 122)) && p[1] == 58 && (p[2] == 92 || p[2] == 47) {
+        return true;
+    }
+    return p.len >= 2 && p[0] == 92 && p[1] == 92;
+}
+
+fn winBuildDropFiles(paths: []string): bool {
+    let mb2w = WDD.mbToWide as fn(u32, u32, ptr, i32, ptr, i32): i32;
+    for i in 0..20 { WDD_BUF[i] = 0; }
+    let base = &WDD_BUF[0] as int;
+    let pFiles = base as ptr as &u32;
+    let fWide = (base + 16) as ptr as &i32;
+    *pFiles = u32(20);
+    *fWide = 1;
+    let at = 20;
+    for i in 0..paths.len {
+        let p = paths[i];
+        if !winIsAbsPath(p) { return false; }
+        let need = int(mb2w(u32(65001), u32(0), p.ptr as ptr, i32(p.len), 0 as ptr, 0));
+        if need <= 0 || at + (need + 2) * 2 > 32768 { return false; }
+        let wrote = int(mb2w(u32(65001), u32(0), p.ptr as ptr, i32(p.len), (base + at) as ptr, i32(need)));
+        if wrote <= 0 { return false; }
+        // Normalize forward slashes to backslashes for Win32 shell drop targets
+        for k in 0..wrote {
+            let u = (base + at + k * 2) as ptr as &u16;
+            if *u == u16(47) { *u = u16(92); }
+        }
+        let nul = (base + at + wrote * 2) as ptr as &u16;
+        *nul = u16(0);
+        at += (wrote + 1) * 2;
+    }
+    let endNul = (base + at) as ptr as &u16;
+    *endNul = u16(0);
+    WDD_LEN = at + 2;
+    return true;
+}
+
+fn winDragFiles(paths: []string): bool {
+    if !winDragLoad() || !winBuildDropFiles(paths) {
+        return false;
+    }
+    if !WDD_OLE_INIT {
+        let oleInit = WDD.oleInit as fn(ptr): i32;
+        oleInit(0 as ptr);
+        WDD_OLE_INIT = true;
+    }
+    sdl.SDL_CaptureMouse(0);
+    let doDrag = WDD.doDragDrop as fn(ptr, ptr, u32, ptr): i32;
+    let effect: u32 = u32(0);
+    // DROPEFFECT_COPY (1) | DROPEFFECT_LINK (4)
+    let hr = doDrag(&WDD_DATA_OBJ[0] as ptr, &WDD_SRC_OBJ[0] as ptr, u32(5), &effect as ptr);
+    if hr == WDD_DRAGDROP_S_DROP && effect != u32(0) {
+        DD_STATE = DragState.Dropped;
+    } else {
+        DD_STATE = DragState.Cancelled;
+    }
+    DD_ENDED = true;
+    return true;
+}

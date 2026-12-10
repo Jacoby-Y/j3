@@ -1,0 +1,304 @@
+/// Desktop top-level window enumeration.
+/// On Windows (`windows_windows.j3`): backed by `EnumWindows`, returning each visible,
+/// non-cloaked, non-tool top-level window with its `HWND` as `id`, title, owning process
+/// executable basename, PID, and frame rectangle in physical desktop pixels.
+/// On Linux (X11 / XWayland): dynamically loads `libX11.so.6` and queries EWMH `_NET_CLIENT_LIST`,
+/// returning each viewable application window with its X11 Window ID as `id`, UTF-8 title
+/// (`_NET_WM_NAME` / `WM_NAME`), executable name (`/proc/<pid>/comm` or `WM_CLASS`), PID
+/// (`_NET_WM_PID`), and root-relative frame rectangle. Returns an empty slice when headless,
+/// on native Wayland without `DISPLAY`, or on macOS/Android/Web.
+
+module j3.game.windows;
+
+use j3.io;
+use j3.memory.{ Arena, List };
+use j3.result.Result;
+use j3.sys;
+use j3.text.{ Text, cstr };
+
+/// One visible top-level desktop window, from `list`.
+pub struct WindowInfo {
+    /// OS window handle (Win32 `HWND` on Windows, usable with ffmpeg `gfxcapture`; X11 Window ID on Linux).
+    id: int;
+    /// Window title (UTF-8).
+    title: string;
+    /// Owning process executable basename (UTF-8, e.g. `"notepad.exe"` or `"firefox"`), or `""` if inaccessible.
+    exe: string;
+    /// Owning process id (0 if unknown).
+    pid: int;
+    /// Frame rectangle left edge in virtual desktop coordinates (physical pixels on Windows; X11 root pixels on Linux).
+    x: int;
+    /// Frame rectangle top edge in virtual desktop coordinates.
+    y: int;
+    /// Frame rectangle width in pixels.
+    w: int;
+    /// Frame rectangle height in pixels.
+    h: int;
+}
+
+struct X11Fns {
+    open: ptr;
+    close: ptr;
+    root: ptr;
+    intern: ptr;
+    getProp: ptr;
+    getAttr: ptr;
+    translate: ptr;
+    free: ptr;
+    setErr: ptr;
+}
+
+fn xIgnoreErr(dpy: ptr, ev: ptr): i32 { return 0; }
+
+fn loadX11(x: &X11Fns): bool {
+    let so = sys.dlopen("libX11.so.6");
+    if so as int == 0 { return false; }
+    x.open = sys.dlsym(so, "XOpenDisplay");
+    x.close = sys.dlsym(so, "XCloseDisplay");
+    x.root = sys.dlsym(so, "XDefaultRootWindow");
+    x.intern = sys.dlsym(so, "XInternAtom");
+    x.getProp = sys.dlsym(so, "XGetWindowProperty");
+    x.getAttr = sys.dlsym(so, "XGetWindowAttributes");
+    x.translate = sys.dlsym(so, "XTranslateCoordinates");
+    x.free = sys.dlsym(so, "XFree");
+    x.setErr = sys.dlsym(so, "XSetErrorHandler");
+    return x.open as int != 0 && x.close as int != 0 && x.root as int != 0
+        && x.intern as int != 0 && x.getProp as int != 0 && x.getAttr as int != 0
+        && x.translate as int != 0 && x.free as int != 0;
+}
+
+fn rd32(p: int): int {
+    return int(*(p as ptr as &i32));
+}
+
+fn rd64(p: int): int {
+    return *(p as ptr as &int);
+}
+
+fn copyStr(p: ptr, len: int, arena: &Arena): string {
+    if p as int == 0 || len <= 0 { return ""; }
+    let src: []u8 = @slice(p, len);
+    let dst = arena.alloc::<u8>(len);
+    for i in 0..len { dst[i] = src[i]; }
+    return dst as string;
+}
+
+fn readPropBytes(x: &X11Fns, dpy: ptr, win: u64, prop: u64, arena: &Arena): string {
+    if prop == u64(0) { return ""; }
+    let getProp = x.getProp as fn(ptr, u64, u64, i64, i64, i32, u64, ptr, ptr, ptr, ptr, ptr): i32;
+    let xfree = x.free as fn(ptr): i32;
+    let actualType: u64 = 0;
+    let actualFmt: i32 = 0;
+    let nitems: u64 = 0;
+    let bytesAfter: u64 = 0;
+    let data: ptr = 0 as ptr;
+    let rc = getProp(dpy, win, prop, i64(0), i64(1024), 0, u64(0),
+        &actualType as ptr, &actualFmt as ptr, &nitems as ptr, &bytesAfter as ptr, &data as ptr);
+    if rc != 0 || data as int == 0 {
+        return "";
+    }
+    let out = "";
+    if actualFmt == 8 && nitems > u64(0) {
+        let len = int(nitems);
+        let b: []u8 = @slice(data, len);
+        while len > 0 && b[len - 1] == 0 { len -= 1; }
+        out = copyStr(data, len, arena);
+    }
+    xfree(data);
+    return out;
+}
+
+fn readPropU32(x: &X11Fns, dpy: ptr, win: u64, prop: u64): int {
+    if prop == u64(0) { return 0; }
+    let getProp = x.getProp as fn(ptr, u64, u64, i64, i64, i32, u64, ptr, ptr, ptr, ptr, ptr): i32;
+    let xfree = x.free as fn(ptr): i32;
+    let actualType: u64 = 0;
+    let actualFmt: i32 = 0;
+    let nitems: u64 = 0;
+    let bytesAfter: u64 = 0;
+    let data: ptr = 0 as ptr;
+    let rc = getProp(dpy, win, prop, i64(0), i64(1), 0, u64(0),
+        &actualType as ptr, &actualFmt as ptr, &nitems as ptr, &bytesAfter as ptr, &data as ptr);
+    if rc != 0 || data as int == 0 {
+        return 0;
+    }
+    let val = if actualFmt == 32 && nitems > u64(0) { rd64(data as int) } else { 0 };
+    xfree(data);
+    return val;
+}
+
+fn isSkippedType(x: &X11Fns, dpy: ptr, win: u64, propType: u64, skip: []u64): bool {
+    if propType == u64(0) { return false; }
+    let getProp = x.getProp as fn(ptr, u64, u64, i64, i64, i32, u64, ptr, ptr, ptr, ptr, ptr): i32;
+    let xfree = x.free as fn(ptr): i32;
+    let actualType: u64 = 0;
+    let actualFmt: i32 = 0;
+    let nitems: u64 = 0;
+    let bytesAfter: u64 = 0;
+    let data: ptr = 0 as ptr;
+    let rc = getProp(dpy, win, propType, i64(0), i64(16), 0, u64(4),
+        &actualType as ptr, &actualFmt as ptr, &nitems as ptr, &bytesAfter as ptr, &data as ptr);
+    if rc != 0 || data as int == 0 {
+        return false;
+    }
+    let bad = false;
+    if actualFmt == 32 {
+        for i in 0..int(nitems) {
+            let a = u64(rd64(data as int + i * 8));
+            for s in skip {
+                if s != u64(0) && a == s { bad = true; break; }
+            }
+            if bad { break; }
+        }
+    }
+    xfree(data);
+    return bad;
+}
+
+fn procComm(pid: int, arena: &Arena): string {
+    if pid <= 0 { return ""; }
+    let t = Text.new(arena);
+    t.pushStr("/proc/");
+    t.pushInt(pid);
+    t.pushStr("/comm");
+    match io.readFile(t.str(), arena) {
+        Result.Ok(bytes) {
+            let n = bytes.len;
+            while n > 0 && (bytes[n - 1] == 10 || bytes[n - 1] == 13 || bytes[n - 1] == 0) {
+                n -= 1;
+            }
+            return bytes[0..n] as string;
+        }
+        Result.Err(_) { return ""; }
+    }
+}
+
+fn wmClassName(raw: string): string {
+    if raw.len == 0 { return ""; }
+    // WM_CLASS has "instance\0Class" (trailing NUL already stripped); prefer the first non-empty part
+    let z = -1;
+    for i in 0..raw.len {
+        if raw[i] == 0 { z = i; break; }
+    }
+    if z > 0 { return raw[0..z]; }
+    if z == 0 && raw.len > 1 { return raw[1..raw.len]; }
+    return raw;
+}
+
+/// List visible top-level application windows on the desktop, copying strings into `arena`.
+/// On Windows: backed by `EnumWindows`, skipping invisible, cloaked (`DWMWA_CLOAKED`),
+/// tool (`WS_EX_TOOLWINDOW`), untitled, and zero-size windows. `id` is the `HWND` integer
+/// (usable with ffmpeg's `gfxcapture` filter); `x`, `y`, `w`, `h` are the DWM extended frame
+/// bounds (falling back to `GetWindowRect`) in physical desktop pixels.
+/// On Linux (X11 / XWayland): backed by EWMH `_NET_CLIENT_LIST` via `libX11.so.6`.
+/// Returns an empty slice when headless or on unsupported targets.
+pub fn list(arena: &Arena): []WindowInfo {
+    if sys.PLATFORM != sys.PLATFORM_LINUX || sys.env("DISPLAY").len == 0 {
+        return arena.alloc::<WindowInfo>(0);
+    }
+    let drv = sys.env("SDL_VIDEODRIVER");
+    if drv == "offscreen" || drv == "dummy" {
+        return arena.alloc::<WindowInfo>(0);
+    }
+    let x = X11Fns {
+        open: 0 as ptr, close: 0 as ptr, root: 0 as ptr, intern: 0 as ptr,
+        getProp: 0 as ptr, getAttr: 0 as ptr, translate: 0 as ptr, free: 0 as ptr,
+        setErr: 0 as ptr,
+    };
+    if !loadX11(&x) {
+        return arena.alloc::<WindowInfo>(0);
+    }
+    let open = x.open as fn(ptr): ptr;
+    let close = x.close as fn(ptr): i32;
+    let rootOf = x.root as fn(ptr): u64;
+    let intern = x.intern as fn(ptr, cstr, i32): u64;
+    let getProp = x.getProp as fn(ptr, u64, u64, i64, i64, i32, u64, ptr, ptr, ptr, ptr, ptr): i32;
+    let getAttr = x.getAttr as fn(ptr, u64, ptr): i32;
+    let translate = x.translate as fn(ptr, u64, u64, i32, i32, ptr, ptr, ptr): i32;
+    let xfree = x.free as fn(ptr): i32;
+
+    let dpy = open(0 as ptr);
+    if dpy as int == 0 {
+        return arena.alloc::<WindowInfo>(0);
+    }
+    // Suppress BadWindow errors if a window closes mid-enumeration
+    let prevErr: ptr = 0 as ptr;
+    if x.setErr as int != 0 {
+        let setErr = x.setErr as fn(ptr): ptr;
+        prevErr = setErr(xIgnoreErr as ptr);
+    }
+    let root = rootOf(dpy);
+    let aClientList = intern(dpy, cstr("_NET_CLIENT_LIST"), 0);
+    let aNetName = intern(dpy, cstr("_NET_WM_NAME"), 0);
+    let aWmName = intern(dpy, cstr("WM_NAME"), 0);
+    let aNetPid = intern(dpy, cstr("_NET_WM_PID"), 0);
+    let aWmClass = intern(dpy, cstr("WM_CLASS"), 0);
+    let aWinType = intern(dpy, cstr("_NET_WM_WINDOW_TYPE"), 0);
+    let skipTypes: [8]u64 = [
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_DESKTOP"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_DOCK"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_TOOLBAR"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_MENU"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_UTILITY"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_SPLASH"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_TOOLTIP"), 0),
+        intern(dpy, cstr("_NET_WM_WINDOW_TYPE_NOTIFICATION"), 0),
+    ];
+
+    let out = List<WindowInfo>.new(arena);
+    let actualType: u64 = 0;
+    let actualFmt: i32 = 0;
+    let nitems: u64 = 0;
+    let bytesAfter: u64 = 0;
+    let data: ptr = 0 as ptr;
+    let rc = getProp(dpy, root, aClientList, i64(0), i64(4096), 0, u64(33),
+        &actualType as ptr, &actualFmt as ptr, &nitems as ptr, &bytesAfter as ptr, &data as ptr);
+    if rc == 0 && data as int != 0 && actualFmt == 32 {
+        let attr: [18]int;
+        for i in 0..int(nitems) {
+            let wid = u64(rd64(data as int + i * 8));
+            if wid == u64(0) { continue; }
+            for k in 0..18 { attr[k] = 0; }
+            if getAttr(dpy, wid, &attr[0] as ptr) == 0 { continue; }
+            let abase = &attr[0] as int;
+            let w = rd32(abase + 8);
+            let h = rd32(abase + 12);
+            let mapState = rd32(abase + 92);
+            let overrideRedirect = rd32(abase + 120);
+            // IsViewable == 2
+            if mapState != 2 || overrideRedirect != 0 || w <= 0 || h <= 0 { continue; }
+            if isSkippedType(&x, dpy, wid, aWinType, skipTypes[:]) { continue; }
+            let title = readPropBytes(&x, dpy, wid, aNetName, arena);
+            if title.len == 0 {
+                title = readPropBytes(&x, dpy, wid, aWmName, arena);
+            }
+            if title.len == 0 { continue; }
+            let pid = readPropU32(&x, dpy, wid, aNetPid);
+            let exe = procComm(pid, arena);
+            if exe.len == 0 {
+                exe = wmClassName(readPropBytes(&x, dpy, wid, aWmClass, arena));
+            }
+            let rx: i32 = 0;
+            let ry: i32 = 0;
+            let child: u64 = 0;
+            translate(dpy, wid, root, 0, 0, &rx as ptr, &ry as ptr, &child as ptr);
+            out.push(WindowInfo {
+                id: int(wid),
+                title: title,
+                exe: exe,
+                pid: pid,
+                x: int(rx),
+                y: int(ry),
+                w: w,
+                h: h,
+            });
+        }
+        xfree(data);
+    }
+    if x.setErr as int != 0 {
+        let setErr = x.setErr as fn(ptr): ptr;
+        setErr(prevErr);
+    }
+    close(dpy);
+    return out.items[0..out.len];
+}

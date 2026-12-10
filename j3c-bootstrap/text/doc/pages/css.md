@@ -114,7 +114,7 @@ Cascade     specificity then source order; a scoped rule counts one extra class,
             letter-spacing word-spacing text-transform text-indent font-variant-numeric font-style text-decoration cursor.
 
 Layout
-  display            block (div etc.), inline (span, small), flex, grid, none, contents (see below)
+  display            block (div etc.), inline (span, small), inline-block (an atomic box in the line), flex, grid, none, contents (see below)
   position           static, relative, absolute (left right top bottom inset, px or %; against the nearest positioned
                      ancestor), fixed (against the window, drawn past the ancestors' `overflow` clips and transforms,
                      ignoring their scroll; an overlay's home), sticky (in flow; `top: Npx` pins it under the top of the nearest
@@ -133,7 +133,7 @@ Layout
                      and its parts, filter, z-index, ...) runs on a box it is a context, a color or background one is not.
                      `order` still orders flex items within the in-flow part.
   isolation          auto | isolate (a stacking context without any other effect)
-  flex               flex-direction, `flex: n` (grow n, zero basis unless flex-basis is set), gap, row-gap, justify-content
+  flex               flex-direction, `flex: n` (grow n, zero basis unless flex-basis is set; `flex-grow: n` is the same), gap, row-gap, column-gap, justify-content
                      (flex-start flex-end center space-between space-around space-evenly), align-items (stretch flex-start
                      flex-end center baseline), min-* auto rule, `flex-wrap: nowrap | wrap | wrap-reverse` (a definite main size:
                      an item that would overflow starts the next line; `gap` is the column gap, `row-gap` the row gap;
@@ -149,7 +149,7 @@ Layout
                      rows. Source/selector/event/Tab order is unchanged. Ordinary ordered subtrees paint in linear time;
                      each canvas-containing ordered child replays generated source slots (large ordered canvas lists can
                      cost quadratic time). Numeric flex remains the grow shorthand; multi-value flex is unsupported.
-  grid               grid-template-columns / grid-template-rows: tracks `100px`, `25%`, `2em`, `1fr`, `auto`, `minmax(min, max)` (min: length, %, auto;
+  grid               grid-template-columns / grid-template-rows: tracks `100px`, `25%`, `2em`, `1fr`, `auto` (its max-content), `max-content` (the same), `minmax(min, max)` (min: length, %, auto;
                      max: length, %, fr, auto), `repeat(n, ...)`, and as the whole value `repeat(auto-fill | auto-fit, <track>...)`: as many repetitions
                      as fit the content width (at least one; auto-fit then collapses the tracks no item uses, so the rest stretch). A repeated
                      track needs a length or % as its min or max: `repeat(auto-fill, minmax(64px, 1fr))` is an inventory. Up to 64 tracks (more

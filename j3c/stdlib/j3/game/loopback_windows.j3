@@ -1,0 +1,644 @@
+/// Windows `j3.game.loopback`: WASAPI loopback capture of the default output device.
+/// Runs COM + WASAPI on a dedicated background thread (never touches the main thread's COM
+/// apartment), hands interleaved PCM to the caller via a non-blocking `tryRead`, handles default
+/// output device switches automatically, and emits clock-paced silence when WASAPI delivers no
+/// packets so audio stays in sync with video.
+
+module j3.game.loopback;
+
+use j3.option.Option;
+use j3.sys;
+use j3.thread;
+use j3.thread.{ Cond, Mutex, Thread };
+
+use lib "ole32" as ole {
+    fn CoInitializeEx(reserved: ptr, coinit: u32): i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(clsid: ptr, outer: ptr, ctx: u32, riid: ptr, out: ptr): i32;
+    fn CoTaskMemFree(p: ptr);
+}
+
+use lib "kernel32" as k32 {
+    fn QueryPerformanceCounter(out: ptr): i32;
+    fn QueryPerformanceFrequency(out: ptr): i32;
+    fn Sleep(ms: u32);
+}
+
+/// PCM sample format reported by `Loopback`.
+pub enum SampleFormat {
+    /// 32-bit IEEE float (`f32le` in ffmpeg).
+    F32,
+    /// Signed 16-bit integer (`s16le` in ffmpeg).
+    S16,
+}
+
+const RING_CAP: int = 2097152; // 2 MiB (~5.4s of 48kHz stereo f32)
+const AUDCLNT_SHAREMODE_SHARED: i32 = 0;
+const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x00020000;
+/// LOOPBACK (0x00020000) | AUTOCONVERTPCM (0x80000000) | SRC_DEFAULT_QUALITY (0x08000000).
+const AUDCLNT_STREAMFLAGS_LOOPBACK_AUTOCONVERT: u32 = 0x88020000;
+const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+/// Active desktop audio loopback capture stream, from `start`.
+pub struct Loopback {
+    /// Actual sample rate in Hz (e.g. 48000, 44100).
+    sampleRate: int;
+    /// Actual channel count (e.g. 2).
+    channels: int;
+    /// Actual sample format (`F32` or `S16`).
+    format: SampleFormat;
+    /// Bytes per sample per channel (4 for `F32`, 2 for `S16`).
+    bytesPerSample: int;
+    /// Internal state pointer (0 when closed).
+    state: ptr;
+
+    /// Non-blocking read of interleaved PCM bytes into `out`.
+    /// Returns the number of bytes copied (always a multiple of `channels * bytesPerSample`),
+    /// or 0 when no samples are ready yet or the stream is closed.
+    fn tryRead(this: &Loopback, out: []u8): int {
+        if this.state as int == 0 || out.len == 0 {
+            return 0;
+        }
+        let s = this.state as &State;
+        let fb = s.frameBytes;
+        if fb <= 0 {
+            return 0;
+        }
+        let maxBytes = (out.len / fb) * fb;
+        if maxBytes <= 0 {
+            return 0;
+        }
+        s.mu.lock();
+        let cap = (s.cap / fb) * fb;
+        let avail = (s.count / fb) * fb;
+        let take = if avail < maxBytes { avail } else { maxBytes };
+        if take > 0 && cap > 0 {
+            let ring: []u8 = @slice(s.ring, cap);
+            let first = cap - s.head;
+            if first > take { first = take; }
+            for i in 0..first {
+                out[i] = ring[s.head + i];
+            }
+            let rem = take - first;
+            for i in 0..rem {
+                out[first + i] = ring[i];
+            }
+            s.head = (s.head + take) % cap;
+            s.count -= take;
+        }
+        s.mu.unlock();
+        return take;
+    }
+
+    /// Stop the capture thread and release WASAPI resources. Safe to call more than once.
+    fn close(this: &Loopback) {
+        if this.state as int == 0 {
+            return;
+        }
+        let s = this.state as &State;
+        s.mu.lock();
+        s.stop = true;
+        s.mu.unlock();
+        thread.join(&s.t);
+        if s.ring as int != 0 {
+            sys.munmap(s.ring, s.cap);
+        }
+        sys.munmap(this.state, @sizeof(State));
+        this.state = 0 as ptr;
+    }
+}
+
+struct State {
+    mu: Mutex;
+    cv: Cond;
+    t: Thread;
+    ready: bool;
+    ok: bool;
+    stop: bool;
+    sampleRate: int;
+    channels: int;
+    format: SampleFormat;
+    bytesPerSample: int;
+    frameBytes: int;
+    ring: ptr;
+    cap: int;
+    head: int;
+    tail: int;
+    count: int;
+}
+
+/// Start capturing desktop audio from the default output device (WASAPI loopback).
+/// Runs capture on a background thread and returns `Option.Some` with the actual
+/// `sampleRate`, `channels`, `format`, and `bytesPerSample`, or `Option.None` if no
+/// default output device is available or WASAPI initialization fails.
+pub fn start(): Option<Loopback> {
+    let raw = sys.mmapAnon(@sizeof(State));
+    if raw as int == 0 {
+        return Option.None;
+    }
+    let ring = sys.mmapAnon(RING_CAP);
+    if ring as int == 0 {
+        sys.munmap(raw, @sizeof(State));
+        return Option.None;
+    }
+    let s = raw as &State;
+    s.ready = false;
+    s.ok = false;
+    s.stop = false;
+    s.ring = ring;
+    s.cap = RING_CAP;
+    s.head = 0;
+    s.tail = 0;
+    s.count = 0;
+
+    thread.spawn(&s.t, "wasapi.loopback", captureLoop, raw);
+
+    s.mu.lock();
+    while !s.ready {
+        s.cv.wait(&s.mu);
+    }
+    let ok = s.ok;
+    let rate = s.sampleRate;
+    let ch = s.channels;
+    let fmt = s.format;
+    let bps = s.bytesPerSample;
+    s.mu.unlock();
+
+    if !ok {
+        thread.join(&s.t);
+        sys.munmap(ring, RING_CAP);
+        sys.munmap(raw, @sizeof(State));
+        return Option.None;
+    }
+
+    return Option.Some(Loopback {
+        sampleRate: rate,
+        channels: ch,
+        format: fmt,
+        bytesPerSample: bps,
+        state: raw,
+    });
+}
+
+// --- COM vtable helpers ---
+
+fn vtblFn(obj: ptr, idx: int): ptr {
+    let vtbl = *(obj as &int);
+    let slot = *((vtbl + idx * 8) as ptr as &int);
+    return slot as ptr;
+}
+
+fn comRelease(obj: ptr) {
+    if obj as int == 0 { return; }
+    let f = vtblFn(obj, 2) as fn(ptr): u32;
+    f(obj);
+}
+
+fn enumDefaultEndpoint(enm: ptr, outDev: &ptr): i32 {
+    // IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4): eRender=0, eConsole=0
+    let f = vtblFn(enm, 4) as fn(ptr, i32, i32, ptr): i32;
+    return f(enm, 0, 0, outDev as ptr);
+}
+
+fn devActivate(dev: ptr, iid: ptr, outObj: &ptr): i32 {
+    // IMMDevice::Activate (slot 3): CLSCTX_ALL = 0x17
+    let f = vtblFn(dev, 3) as fn(ptr, ptr, u32, ptr, ptr): i32;
+    return f(dev, iid, u32(0x17), 0 as ptr, outObj as ptr);
+}
+
+fn devGetId(dev: ptr, outStr: &ptr): i32 {
+    // IMMDevice::GetId (slot 5)
+    let f = vtblFn(dev, 5) as fn(ptr, ptr): i32;
+    return f(dev, outStr as ptr);
+}
+
+fn acGetMixFormat(ac: ptr, outFmt: &ptr): i32 {
+    // IAudioClient::GetMixFormat (slot 8)
+    let f = vtblFn(ac, 8) as fn(ptr, ptr): i32;
+    return f(ac, outFmt as ptr);
+}
+
+fn acInitialize(ac: ptr, flags: u32, bufDur: i64, fmt: ptr): i32 {
+    // IAudioClient::Initialize (slot 3)
+    let f = vtblFn(ac, 3) as fn(ptr, i32, u32, i64, i64, ptr, ptr): i32;
+    return f(ac, AUDCLNT_SHAREMODE_SHARED, flags, bufDur, i64(0), fmt, 0 as ptr);
+}
+
+fn acStart(ac: ptr): i32 {
+    // IAudioClient::Start (slot 10)
+    let f = vtblFn(ac, 10) as fn(ptr): i32;
+    return f(ac);
+}
+
+fn acStop(ac: ptr): i32 {
+    // IAudioClient::Stop (slot 11)
+    let f = vtblFn(ac, 11) as fn(ptr): i32;
+    return f(ac);
+}
+
+fn acGetService(ac: ptr, iid: ptr, outSvc: &ptr): i32 {
+    // IAudioClient::GetService (slot 14)
+    let f = vtblFn(ac, 14) as fn(ptr, ptr, ptr): i32;
+    return f(ac, iid, outSvc as ptr);
+}
+
+fn capGetNextPacketSize(cap: ptr, outFrames: &u32): i32 {
+    // IAudioCaptureClient::GetNextPacketSize (slot 5)
+    let f = vtblFn(cap, 5) as fn(ptr, ptr): i32;
+    return f(cap, outFrames as ptr);
+}
+
+fn capGetBuffer(cap: ptr, outData: &ptr, outFrames: &u32, outFlags: &u32): i32 {
+    // IAudioCaptureClient::GetBuffer (slot 3)
+    let f = vtblFn(cap, 3) as fn(ptr, ptr, ptr, ptr, ptr, ptr): i32;
+    return f(cap, outData as ptr, outFrames as ptr, outFlags as ptr, 0 as ptr, 0 as ptr);
+}
+
+fn capReleaseBuffer(cap: ptr, frames: u32): i32 {
+    // IAudioCaptureClient::ReleaseBuffer (slot 4)
+    let f = vtblFn(cap, 4) as fn(ptr, u32): i32;
+    return f(cap, frames);
+}
+
+fn rd16(p: int): u16 {
+    return *(p as ptr as &u16);
+}
+
+fn rd32(p: int): u32 {
+    return *(p as ptr as &u32);
+}
+
+fn wr16(p: int, v: u16) {
+    let r = p as ptr as &u16;
+    *r = v;
+}
+
+fn wr32(p: int, v: u32) {
+    let r = p as ptr as &u32;
+    *r = v;
+}
+
+fn sameWide(a: ptr, b: ptr): bool {
+    if a as int == 0 || b as int == 0 {
+        return a as int == b as int;
+    }
+    let i = 0;
+    while true {
+        let ca = rd16(a as int + i * 2);
+        let cb = rd16(b as int + i * 2);
+        if ca != cb { return false; }
+        if ca == u16(0) { return true; }
+        i += 1;
+    }
+    return true;
+}
+
+/// Push `nbytes` from `src` (or zeros when `silent` is true) into the ring buffer.
+/// Drops oldest whole frames if full so the capture thread never blocks.
+fn ringPush(s: &State, src: ptr, nbytes: int, silent: bool) {
+    if nbytes <= 0 { return; }
+    let fb = s.frameBytes;
+    if fb <= 0 { return; }
+    // Align cap to a multiple of frameBytes for clean frame boundaries
+    let cap = (s.cap / fb) * fb;
+    if cap <= 0 { return; }
+    s.mu.lock();
+    let ring: []u8 = @slice(s.ring, cap);
+    let data = src;
+    let len = nbytes;
+    if len > cap {
+        let skip = ((len - cap) / fb) * fb;
+        if !silent {
+            data = (src as int + skip) as ptr;
+        }
+        len -= skip;
+        if len > cap { len = cap; }
+    }
+    if s.count + len > cap {
+        let drop = s.count + len - cap;
+        let dropAligned = ((drop + fb - 1) / fb) * fb;
+        if dropAligned > s.count { dropAligned = s.count; }
+        s.head = (s.head + dropAligned) % cap;
+        s.count -= dropAligned;
+    }
+    let first = cap - s.tail;
+    if first > len { first = len; }
+    if silent {
+        for i in 0..first { ring[s.tail + i] = 0; }
+        let rem = len - first;
+        for i in 0..rem { ring[i] = 0; }
+    } else {
+        let sb: []u8 = @slice(data, len);
+        for i in 0..first { ring[s.tail + i] = sb[i]; }
+        let rem = len - first;
+        for i in 0..rem { ring[i] = sb[first + i]; }
+    }
+    s.tail = (s.tail + len) % cap;
+    s.count += len;
+    s.mu.unlock();
+}
+
+struct ActiveStream {
+    dev: ptr;
+    devId: ptr;
+    ac: ptr;
+    cap: ptr;
+}
+
+fn closeStream(st: &ActiveStream) {
+    if st.ac as int != 0 {
+        acStop(st.ac);
+    }
+    comRelease(st.cap);
+    comRelease(st.ac);
+    comRelease(st.dev);
+    if st.devId as int != 0 {
+        ole.CoTaskMemFree(st.devId);
+    }
+    st.dev = 0 as ptr;
+    st.devId = 0 as ptr;
+    st.ac = 0 as ptr;
+    st.cap = 0 as ptr;
+}
+
+/// Fill a 40-byte `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` for `rate`, `ch`, `fmt`.
+/// Uses `WAVEFORMATEXTENSIBLE` when `ch > 2` as required by WASAPI.
+fn fillWfx(buf: []u8, rate: int, ch: int, fmt: SampleFormat) {
+    let base = buf.ptr as int;
+    for i in 0..40 { buf[i] = 0; }
+    let bps = match fmt { SampleFormat.F32 { 4 } SampleFormat.S16 { 2 } };
+    let isFloat = match fmt { SampleFormat.F32 { true } SampleFormat.S16 { false } };
+    let blockAlign = ch * bps;
+    let ext = ch > 2;
+    let tag: u16 = if ext { WAVE_FORMAT_EXTENSIBLE } else if isFloat { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM };
+    wr16(base + 0, tag);
+    wr16(base + 2, u16(ch));
+    wr32(base + 4, u32(rate));
+    wr32(base + 8, u32(rate * blockAlign));
+    wr16(base + 12, u16(blockAlign));
+    wr16(base + 14, u16(bps * 8));
+    if ext {
+        wr16(base + 16, u16(22));
+        wr16(base + 18, u16(bps * 8));
+        wr32(base + 20, u32(0));
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT (3) or PCM (1): {0000000x-0000-0010-8000-00AA00389B71}
+        wr32(base + 24, u32(if isFloat { 3 } else { 1 }));
+        wr16(base + 28, u16(0));
+        wr16(base + 30, u16(0x0010));
+        buf[32] = 0x80; buf[33] = 0x00; buf[34] = 0x00; buf[35] = 0xAA;
+        buf[36] = 0x00; buf[37] = 0x38; buf[38] = 0x9B; buf[39] = 0x71;
+    }
+}
+
+/// Open default output device for loopback. If `fixedFmt` is non-null, request that format
+/// with `AUTOCONVERTPCM` (used on device switches so the caller's stream format never changes).
+/// Otherwise inspect `GetMixFormat` and store the stream format in `s`.
+fn openDefault(enm: ptr, iidAc: ptr, iidCap: ptr, s: &State, fixedFmt: ptr, out: &ActiveStream): bool {
+    let dev: ptr = 0 as ptr;
+    if enumDefaultEndpoint(enm, &dev) < 0 || dev as int == 0 {
+        return false;
+    }
+    let devId: ptr = 0 as ptr;
+    devGetId(dev, &devId);
+    let ac: ptr = 0 as ptr;
+    if devActivate(dev, iidAc, &ac) < 0 || ac as int == 0 {
+        if devId as int != 0 { ole.CoTaskMemFree(devId); }
+        comRelease(dev);
+        return false;
+    }
+
+    let hr: i32 = -1;
+    let bufDur: i64 = i64(1000000); // 100 ms in 100-ns units
+    if fixedFmt as int != 0 {
+        // Re-opening after a device change: keep the same PCM format via WASAPI autoconvert
+        hr = acInitialize(ac, AUDCLNT_STREAMFLAGS_LOOPBACK_AUTOCONVERT, bufDur, fixedFmt);
+    } else {
+        let mix: ptr = 0 as ptr;
+        if acGetMixFormat(ac, &mix) < 0 || mix as int == 0 {
+            comRelease(ac);
+            if devId as int != 0 { ole.CoTaskMemFree(devId); }
+            comRelease(dev);
+            return false;
+        }
+        let p = mix as int;
+        let tag = rd16(p);
+        let ch = int(rd16(p + 2));
+        let rate = int(rd32(p + 4));
+        let bits = int(rd16(p + 14));
+        let isFloat = (tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32);
+        let isS16 = (tag == WAVE_FORMAT_PCM && bits == 16);
+        if tag == WAVE_FORMAT_EXTENSIBLE && rd16(p + 16) >= u16(22) {
+            let sub = rd32(p + 24);
+            if sub == u32(3) && bits == 32 { isFloat = true; }
+            if sub == u32(1) && bits == 16 { isS16 = true; }
+        }
+        if (isFloat || isS16) && rate > 0 && ch > 0 {
+            s.sampleRate = rate;
+            s.channels = ch;
+            s.format = if isFloat { SampleFormat.F32 } else { SampleFormat.S16 };
+            s.bytesPerSample = if isFloat { 4 } else { 2 };
+            s.frameBytes = ch * s.bytesPerSample;
+            hr = acInitialize(ac, AUDCLNT_STREAMFLAGS_LOOPBACK, bufDur, mix);
+        } else {
+            // Unusual mix format (e.g. 24-bit int): convert to F32 at native rate & channels
+            s.sampleRate = if rate > 0 { rate } else { 48000 };
+            s.channels = if ch > 0 { ch } else { 2 };
+            s.format = SampleFormat.F32;
+            s.bytesPerSample = 4;
+            s.frameBytes = s.channels * 4;
+            let wfx: [40]u8;
+            fillWfx(wfx[:], s.sampleRate, s.channels, SampleFormat.F32);
+            hr = acInitialize(ac, AUDCLNT_STREAMFLAGS_LOOPBACK_AUTOCONVERT, bufDur, &wfx[0] as ptr);
+        }
+        ole.CoTaskMemFree(mix);
+    }
+
+    if hr < 0 {
+        comRelease(ac);
+        if devId as int != 0 { ole.CoTaskMemFree(devId); }
+        comRelease(dev);
+        return false;
+    }
+
+    let cap: ptr = 0 as ptr;
+    if acGetService(ac, iidCap, &cap) < 0 || cap as int == 0 {
+        comRelease(ac);
+        if devId as int != 0 { ole.CoTaskMemFree(devId); }
+        comRelease(dev);
+        return false;
+    }
+    if acStart(ac) < 0 {
+        comRelease(cap);
+        comRelease(ac);
+        if devId as int != 0 { ole.CoTaskMemFree(devId); }
+        comRelease(dev);
+        return false;
+    }
+
+    out.dev = dev;
+    out.devId = devId;
+    out.ac = ac;
+    out.cap = cap;
+    return true;
+}
+
+fn qpcNow(): int {
+    let v: int = 0;
+    k32.QueryPerformanceCounter(&v as ptr);
+    return v;
+}
+
+fn qpcFreq(): int {
+    let v: int = 1;
+    k32.QueryPerformanceFrequency(&v as ptr);
+    return if v > 0 { v } else { 1 };
+}
+
+fn captureLoop(arg: ptr) {
+    let s = arg as &State;
+    let hrCo = ole.CoInitializeEx(0 as ptr, u32(0));
+    let coInit = hrCo >= 0;
+
+    // CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+    let clsidEnum: [16]u8 = [
+        0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46,
+        0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E,
+    ];
+    // IID_IMMDeviceEnumerator {A95664D2-9614-4F35-A746-DE8DB63617E6}
+    let iidEnum: [16]u8 = [
+        0xD2, 0x64, 0x56, 0xA9, 0x14, 0x96, 0x35, 0x4F,
+        0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6,
+    ];
+    // IID_IAudioClient {1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}
+    let iidAc: [16]u8 = [
+        0x4C, 0xAD, 0xB9, 0x1C, 0xFA, 0xDB, 0x32, 0x4C,
+        0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2,
+    ];
+    // IID_IAudioCaptureClient {C8ADBD64-E71E-48A0-A4DE-185C395CD317}
+    let iidCap: [16]u8 = [
+        0x64, 0xBD, 0xAD, 0xC8, 0x1E, 0xE7, 0xA0, 0x48,
+        0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17,
+    ];
+
+    let enm: ptr = 0 as ptr;
+    let hr = ole.CoCreateInstance(&clsidEnum[0] as ptr, 0 as ptr, u32(0x17), &iidEnum[0] as ptr, &enm as ptr);
+    let st = ActiveStream { dev: 0 as ptr, devId: 0 as ptr, ac: 0 as ptr, cap: 0 as ptr };
+    let opened = hr >= 0 && enm as int != 0 && openDefault(enm, &iidAc[0] as ptr, &iidCap[0] as ptr, s, 0 as ptr, &st);
+
+    s.mu.lock();
+    s.ok = opened;
+    s.ready = true;
+    s.cv.signal();
+    s.mu.unlock();
+
+    if !opened {
+        comRelease(enm);
+        if coInit { ole.CoUninitialize(); }
+        return;
+    }
+
+    // Keep the chosen WAVEFORMATEX(TENSIBLE) for re-opening if the default output device changes
+    let wfx: [40]u8;
+    fillWfx(wfx[:], s.sampleRate, s.channels, s.format);
+
+    let freq = qpcFreq();
+    let t0 = qpcNow();
+    let framesEmitted = 0;
+    // Allow 30 ms of jitter before injecting clock-paced silence
+    let silenceLag = s.sampleRate * 3 / 100;
+    let lastCheck = t0;
+    let checkInterval = freq / 4; // check default device every ~250 ms
+
+    while true {
+        s.mu.lock();
+        let stopping = s.stop;
+        s.mu.unlock();
+        if stopping { break; }
+
+        let needReopen = st.cap as int == 0;
+        let gotAudio = false;
+
+        if !needReopen {
+            while true {
+                let pkt: u32 = 0;
+                let hrNext = capGetNextPacketSize(st.cap, &pkt);
+                if hrNext < 0 {
+                    needReopen = true;
+                    break;
+                }
+                if pkt == u32(0) { break; }
+                let data: ptr = 0 as ptr;
+                let nframes: u32 = 0;
+                let flags: u32 = 0;
+                let hrBuf = capGetBuffer(st.cap, &data, &nframes, &flags);
+                if hrBuf < 0 {
+                    needReopen = true;
+                    break;
+                }
+                if nframes > u32(0) {
+                    let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != u32(0) || data as int == 0;
+                    ringPush(s, data, int(nframes) * s.frameBytes, silent);
+                    framesEmitted += int(nframes);
+                    gotAudio = true;
+                }
+                capReleaseBuffer(st.cap, nframes);
+            }
+        }
+
+        let now = qpcNow();
+        // Periodically check if the default output device changed
+        if !needReopen && now - lastCheck >= checkInterval {
+            lastCheck = now;
+            let curDev: ptr = 0 as ptr;
+            if enumDefaultEndpoint(enm, &curDev) >= 0 && curDev as int != 0 {
+                let curId: ptr = 0 as ptr;
+                if devGetId(curDev, &curId) >= 0 {
+                    if !sameWide(curId, st.devId) {
+                        needReopen = true;
+                    }
+                    if curId as int != 0 { ole.CoTaskMemFree(curId); }
+                }
+                comRelease(curDev);
+            } else {
+                needReopen = true;
+            }
+        }
+
+        if needReopen {
+            let wasOpen = st.cap as int != 0;
+            closeStream(&st);
+            if wasOpen || now - lastCheck >= checkInterval {
+                lastCheck = now;
+                openDefault(enm, &iidAc[0] as ptr, &iidCap[0] as ptr, s, &wfx[0] as ptr, &st);
+            }
+        }
+
+        // Clock-paced silence: WASAPI loopback emits no packets when nothing is playing.
+        // Keep the output stream moving at the real-time sample rate so video/audio stay in sync.
+        let elapsed = now - t0;
+        let expected = (elapsed / freq) * s.sampleRate + ((elapsed % freq) * s.sampleRate) / freq;
+        if expected - framesEmitted > silenceLag {
+            let fill = expected - framesEmitted;
+            // Cap a single fill to 200 ms to avoid huge spikes after sleep/resume
+            let maxFill = s.sampleRate / 5;
+            if fill > maxFill {
+                fill = maxFill;
+                framesEmitted = expected - fill;
+            }
+            ringPush(s, 0 as ptr, fill * s.frameBytes, true);
+            framesEmitted += fill;
+        } else if gotAudio && framesEmitted > expected + silenceLag {
+            // Re-anchor clock if device hardware clock runs slightly ahead of QPC
+            framesEmitted = expected;
+        }
+
+        k32.Sleep(u32(10));
+    }
+
+    closeStream(&st);
+    comRelease(enm);
+    if coInit { ole.CoUninitialize(); }
+}

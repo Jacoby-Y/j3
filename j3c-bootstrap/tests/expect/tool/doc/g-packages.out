@@ -49,7 +49,7 @@ Git deps and j3.lock:
     lock and the cache present no git runs, so builds work offline and everyone gets the same
     code. A branch or default-branch dep stays at its locked commit until you update it.
     ~/.cache/j3 here and below is the cache root: J3_CACHE, else $XDG_CACHE_HOME/j3, else
-    ~/.cache/j3, else %LOCALAPPDATA%\j3 on Windows.
+    ~/.cache/j3; on Windows %LOCALAPPDATA%\j3 comes before ~/.cache/j3 (Git Bash sets HOME).
 
     j3c fetch                 download every git dep now, write j3.lock, print where each one lives
     j3c update [name]         move git deps (or one) to the newest commit of their tag/branch
