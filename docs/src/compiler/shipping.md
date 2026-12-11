@@ -44,6 +44,10 @@ Because `/opt` is read-only, the launcher runs the game from `~/.local/share/<na
 sudo apt install ./target/dist/mygame_0.1.0_amd64.deb
 ```
 
+### Web
+
+`j3c build --release --target web` with `zip` in `build_outputs` writes `target/dist/<name>-web.zip`, a page you can upload to itch.io or any static host. It needs `j3c setup --web` once. See `j3c doc web`.
+
 ### apk
 
 An Android package for phones and emulators. See `j3c doc android`.

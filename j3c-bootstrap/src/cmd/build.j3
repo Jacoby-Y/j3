@@ -5,7 +5,7 @@
 // J3: The stat-only shortcut first (`stamp.unchangedProject`: no parse at all); else checks to `Stage.Passes`,
 //     prints warnings, skips emit and clang when `stamp.upToDate`, else builds to `Stage.Link` and stamps
 //     (the driver writes `target/a.out` for a program with no manifest). Shares `peelRun`, `printFail`,
-//     `printWarnings`, `refuseLib` and `noHello` with `cmd/run.j3`.
+//     `refuseLib` and `noHello` with `cmd/run.j3`.
 // J3: `[emit] targets` with several entries: Rust builds them on one thread each; here one `Session` per
 //     triple (`Options.target`), one after the other, paths printed in manifest order. As in Rust the
 //     project is checked once for the primary target first (its warnings) and every target is tried even
@@ -25,10 +25,10 @@ use j3.result.Result;
 use j3.text.Text;
 use j3c.base.intern.own;
 use j3c.base.phase.Phases;
-use j3c.cmd.check.{ err, failText, out };
+use j3c.cmd.check.{ err, failText, out, printWarnings };
 use j3c.cmd.gen;
 use j3c.cmd.check.printFail;
-use j3c.cmd.run.{ noFlags, noHello, peelRun, printWarnings, refuseLib, sessionFor };
+use j3c.cmd.run.{ noFlags, noHello, peelRun, refuseLib, sessionFor };
 use j3c.cmd.stamp;
 use j3c.cmd.stamp.{ StampFlags, Unchanged };
 use j3c.driver;
@@ -88,6 +88,7 @@ pub fn buildCmd(rest: []string): int {
             ph.begin("parse");
             ph.begin("up to date");
             out(Text.new(&mem).add(u.e.cc.out).add("\n").str());
+            if !siteOk(&u.m, u.e.target, u.e.cc.out, &mem) { return 1; }
             let one: [1]Built = [Built { triple: u.e.target, exe: u.e.cc.out }];
             return package(&u.m, one[..], f.release, &ph, Option.None, &mem);
         }
@@ -147,7 +148,7 @@ fn project(s: &Session): Option<Manifest> {
     }
 }
 
-/// Rust `build_inner` after `emit_opts`: the Android toolchain check, then one output (up to date, or
+/// Rust `build_inner` after `emit_opts`: the Android or web toolchain check, then one output (up to date, or
 /// linked and stamped) or one per `[emit] targets` entry (`want`: only those, from `--target`).
 fn buildInner(s: &Session, e: &EmitOpts, m: Option<Manifest>, want: &List<string>, log: &Log): int {
     let all = List<string>.new(log.mem);
@@ -174,9 +175,9 @@ fn buildInner(s: &Session, e: &EmitOpts, m: Option<Manifest>, want: &List<string
         }
     }
     for i in 0..picked.len {
-        if !androidOk(picked.items[i], log) { return 1; }
+        if !kitOk(picked.items[i], log) { return 1; }
     }
-    if !androidOk(e.target, log) { return 1; }
+    if !kitOk(e.target, log) { return 1; }
     if picked.len <= 1 && want.len == 0 {
         let exe = e.cc.out;
         if stamp.upToDate(s, e) {
@@ -194,6 +195,7 @@ fn buildInner(s: &Session, e: &EmitOpts, m: Option<Manifest>, want: &List<string
         }
         match m {
             Option.Some(x) {
+                if !siteOk(&x, e.target, exe, log.mem) { return 1; }
                 let one: [1]Built = [Built { triple: e.target, exe: own(log.mem, exe) }];
                 return package(&x, one[..], log.release, &s.phases, Option.Some(log), log.mem);
             }
@@ -210,13 +212,27 @@ fn buildInner(s: &Session, e: &EmitOpts, m: Option<Manifest>, want: &List<string
             let outs = List<Built>.new(log.mem);
             for i in 0..picked.len {
                 let t = picked.items[i];
-                outs.push(Built { triple: t, exe: x.outPathFor(t, log.mem) });
+                let exe = x.outPathFor(t, log.mem);
+                if !siteOk(&x, t, exe, log.mem) { return 1; }
+                outs.push(Built { triple: t, exe: exe });
             }
             return package(&x, outs.items[0..outs.len], log.release, &s.phases, Option.Some(log), log.mem);
         }
         Option.None {}
     }
     return if failed { 1 } else { 0 };
+}
+
+/// A web build's page and files, written around `wasm` (other targets: nothing to do); false after printing why not.
+pub fn siteOk(m: &Manifest, triple: string, wasm: string, mem: &Arena): bool {
+    if toolchain.targetOs(triple) != TargetOs.Web { return true; }
+    match dist.stageWeb(m, wasm, mem) {
+        Result.Ok(_) { return true; }
+        Result.Err(x) {
+            printFail(x, mem);
+            return false;
+        }
+    }
 }
 
 /// `--target` values, each a triple of a known OS (`manifest.load` already put them in `[emit] target`),
@@ -226,7 +242,7 @@ fn pickTargets(want: &List<string>, mem: &Arena): Result<List<string>, string> {
     for i in 0..want.len {
         let w = want.items[i];
         if toolchain.targetOs(w) == TargetOs.Other {
-            return Result.Err(Text.new(mem).add("--target `").add(w).add("` is not a known target triple (e.g. x86_64-pc-linux-gnu, x86_64-pc-windows-gnu, aarch64-linux-android)").str());
+            return Result.Err(Text.new(mem).add("--target `").add(w).add("` is not a known target triple (e.g. x86_64-pc-linux-gnu, x86_64-pc-windows-gnu, aarch64-linux-android, web)").str());
         }
         let seen = false;
         for j in 0..picked.len { if picked.items[j] == w { seen = true; } }
@@ -257,10 +273,11 @@ fn package(m: &Manifest, built: []Built, release: bool, ph: &Phases, log: Option
     }
 }
 
-/// Rust `android::ready` for an Android triple; false after printing why not.
-fn androidOk(triple: string, log: &Log): bool {
-    if toolchain.targetOs(triple) != TargetOs.Android { return true; }
-    match toolchain.androidReady(triple, log.mem) {
+/// The toolchain of an Android or web triple is there; false after printing why not.
+fn kitOk(triple: string, log: &Log): bool {
+    let os = toolchain.targetOs(triple);
+    if os != TargetOs.Android && os != TargetOs.Web { return true; }
+    match if os == TargetOs.Web { toolchain.webReady(log.mem) } else { toolchain.androidReady(triple, log.mem) } {
         Result.Ok(_) { return true; }
         Result.Err(x) {
             fail(log, x);

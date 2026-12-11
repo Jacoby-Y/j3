@@ -15,6 +15,8 @@ pub enum PinKind {
     Toolchain,
     /// `<cacheRoot>/sdl2-mingw/<folder>`; fetched on every host.
     Sdl,
+    /// `<cacheRoot>/toolchain/<folder>`; fetched only by `j3c setup --web`.
+    Web,
 }
 
 /// One pinned download. The archive holds one top folder, `top`, which lands at `<kind dir>/<folder>`.
@@ -61,6 +63,25 @@ pub fn pins(): [5]Pin {
     ];
 }
 
+const WASI_SDK: string = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/";
+
+/// The clang and wasm-ld of browser builds for this kind of host (hashes: GitHub's release asset digests, the
+/// Windows one also checked by downloading once). None where no archive is pinned: `J3_WASM_CLANG` names one.
+pub fn webPin(windows: bool, x64: bool, arena: &Arena): Option<Pin> {
+    if !x64 { return Option.None; }
+    let p = Pin { name: "wasi-sdk 34 (clang for browser builds)", url: "", sha256: "", top: "", folder: "wasi-sdk-34", kind: PinKind.Web, date: "2026-12-10" };
+    if windows {
+        p.url = Text.new(arena).add(WASI_SDK).add("wasi-sdk-34.0-x86_64-windows.tar.gz").str();
+        p.sha256 = "cccb5c323a9b34f0349a9b09e8804a0a7632c68c3310f4b5f437ed57d7e71d8f";
+        p.top = "wasi-sdk-34.0-x86_64-windows";
+    } else {
+        p.url = Text.new(arena).add(WASI_SDK).add("wasi-sdk-34.0-x86_64-linux.tar.gz").str();
+        p.sha256 = "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4";
+        p.top = "wasi-sdk-34.0-x86_64-linux";
+    }
+    return Option.Some(p);
+}
+
 /// llvm-mingw sysroots `setup` deletes after unpacking (`<arch>-w64-mingw32`): j3c targets x86_64 only, and
 /// this halves the tree. `generic-w64-mingw32` (shared headers) stays.
 const PRUNE_ARCHES: [4]string = ["i686", "armv7", "aarch64", "arm64ec"];
@@ -79,7 +100,7 @@ pub fn hostTool(name: string, arena: &Arena): string {
 
 /// `<cacheRoot>/<toolchain|sdl2-mingw>/<folder>` for `p`.
 pub fn pinDest(root: string, p: &Pin, arena: &Arena): string {
-    let sub = match p.kind { PinKind.Toolchain { "toolchain" } PinKind.Sdl { "sdl2-mingw" } };
+    let sub = if p.kind == PinKind.Sdl { "sdl2-mingw" } else { "toolchain" };
     return path.join(path.join(root, sub, arena), p.folder, arena);
 }
 
@@ -168,14 +189,20 @@ fn fetchVerified(p: &Pin, archive: string, arena: &Arena): Result<bool, string> 
     return Result.Ok(true);
 }
 
-/// Unpack `archive` into the existing folder `into`.
-fn unpack(archive: string, into: string, arena: &Arena): Result<bool, string> {
+/// Unpack `archive` into the existing folder `into`: all of it, or the files `only`.
+fn unpack(archive: string, into: string, only: []string, arena: &Arena): Result<bool, string> {
     if sys.PLATFORM != sys.PLATFORM_WINDOWS && endsWith(archive, ".zip") {
         let argv: [5]string = ["unzip", "-q", archive, "-d", into];
         return runTool(argv[..], arena);
     }
-    let argv: [5]string = [hostTool("tar", arena), "-xf", archive, "-C", into];
-    return runTool(argv[..], arena);
+    let argv = List<string>.new(arena);
+    argv.push(hostTool("tar", arena));
+    argv.push("-xf");
+    argv.push(archive);
+    argv.push("-C");
+    argv.push(into);
+    for i in 0..only.len { argv.push(only[i]); }
+    return runTool(argv.items[0..argv.len], arena);
 }
 
 /// Download, check, unpack and move `p` to `dest`. A stale `<dest>.partial` from a cut-off run is removed first.
@@ -188,7 +215,13 @@ fn install(p: &Pin, root: string, dest: string, arena: &Arena): Result<bool, str
     fetchVerified(p, archive, arena)?;
     fsx.makeDirs(partial, arena)?;
     say(Text.new(arena).add("  unpacking ").add(pinFile(p)).add("\n").str());
-    unpack(archive, partial, arena)?;
+    let only = List<string>.new(arena);
+    // of wasi-sdk's 2 GB only these run; off Windows they are links to files whose names change, so all of it stays
+    if p.kind == PinKind.Web && endsWith(p.top, "windows") {
+        only.push(Text.new(arena).add(p.top).add("/bin/clang.exe").str());
+        only.push(Text.new(arena).add(p.top).add("/bin/wasm-ld.exe").str());
+    }
+    unpack(archive, partial, only.items[0..only.len], arena)?;
     let top = path.join(partial, p.top, arena);
     if !fsx.isDir(top) {
         fsx.removeTree(partial, arena);
@@ -240,6 +273,41 @@ fn refreshDlls(kit: string, arena: &Arena): Result<bool, string> {
     return Result.Ok(true);
 }
 
+/// Fetch `p` unless it is there: Ok(it was fetched). An Err is already printed.
+fn ensure(p: &Pin, root: string, arena: &Arena): Result<bool, string> {
+    let dest = pinDest(root, p, arena);
+    if fsx.isDir(dest) { return Result.Ok(false); }
+    say(Text.new(arena).add(p.name).add(" -> ").add(dest).add("\n").str());
+    match install(p, root, dest, arena) {
+        Result.Ok(_) { return Result.Ok(true); }
+        Result.Err(e) {
+            let m = Text.new(arena).add("error: ").add(p.name).add(": ").add(e).add("\n").str();
+            sys.write(2, m.ptr as ptr, m.len);
+            return Result.Err(e);
+        }
+    }
+}
+
+/// `j3c setup --web`: fetch the clang for browser builds; the exit code.
+pub fn setupWeb(arena: &Arena): int {
+    let root = match config.cacheRoot(arena) { Option.Some(r) { r } Option.None { "" } };
+    let m = "";
+    match webPin(setupForWindows(), sys.ARCH == sys.ARCH_X86_64, arena) {
+        Option.Some(p) {
+            if root.len > 0 {
+                match ensure(&p, root, arena) {
+                    Result.Ok(new) { say(Text.new(arena).add(if new { "done: " } else { "up to date: " }).add(pinDest(root, &p, arena)).add("\n").str()); return 0; }
+                    Result.Err(_) { return 1; }
+                }
+            }
+            m = "error: no cache folder: set J3_CACHE (or HOME / LOCALAPPDATA)\n";
+        }
+        Option.None { m = "error: j3c has no download of the browser toolchain for this machine: set J3_WASM_CLANG to the clang of a wasi-sdk 34 (or of an LLVM with lld)\n"; }
+    }
+    sys.write(2, m.ptr as ptr, m.len);
+    return 1;
+}
+
 /// `j3c setup [--sdl-only]`: fetch what is missing; the exit code. Off Windows only the SDL kit is fetched.
 pub fn setupRun(sdlOnly: bool, arena: &Arena): int {
     let root = "";
@@ -255,18 +323,10 @@ pub fn setupRun(sdlOnly: bool, arena: &Arena): int {
     let changed = false;
     let ps = pins();
     for i in 0..PIN_COUNT {
-        let p = ps[i];
-        if p.kind == PinKind.Toolchain && !withToolchain { continue; }
-        let dest = pinDest(root, &p, arena);
-        if fsx.isDir(dest) { continue; }
-        say(Text.new(arena).add(p.name).add(" -> ").add(dest).add("\n").str());
-        match install(&p, root, dest, arena) {
-            Result.Ok(_) { changed = true; }
-            Result.Err(e) {
-                let m = Text.new(arena).add("error: ").add(p.name).add(": ").add(e).add("\n").str();
-                sys.write(2, m.ptr as ptr, m.len);
-                return 1;
-            }
+        if ps[i].kind == PinKind.Toolchain && !withToolchain { continue; }
+        match ensure(&ps[i], root, arena) {
+            Result.Ok(new) { if new { changed = true; } }
+            Result.Err(_) { return 1; }
         }
     }
     let kit = mingwSdlRoot(arena);

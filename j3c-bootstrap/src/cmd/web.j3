@@ -1,10 +1,552 @@
-// `j3c -e web serve|run`: the dev server for web builds (plan 04).
+// Run a web build: a small HTTP server for `target/web/` and a browser pointed at it. `j3c run --target web` and
+// `j3c -e web serve|run DIR` both end here (`j3c doc web`).
 //
 // Port of: j3c/src/web/mod.rs, web/serve.rs
-// J3: Deferred (user, 2026-11-18): not ported yet; stubs keep their signatures. See plans/06-deferred-tools.md.
+// J3: One thread: every open connection is polled, so a browser's idle spare connections block nobody. Each response
+//     closes its connection. The page streams the program's output to `/__j3/log`, its screenshot to `/__j3/file`
+//     and its exit code to `/__j3/exit` (`j3web.js`).
 module j3c.cmd.web;
 
-use j3c.base.diag;
+use j3.io;
+use j3.io.path;
+use j3.memory.{ Arena, List };
+use j3.net.tcp;
+use j3.net.tcp.{ Conn, Listener };
+use j3.netsys;
+use j3.option.Option;
+use j3.proc;
+use j3.proc.{ Child, StartOpts };
+use j3.result.Result;
+use j3.sys;
+use j3.text.{ Text, contains, endsWith, find, lastIndexOf, parseInt, startsWith };
+use j3c.base.fsx;
+use j3c.cmd.check.{ err, out };
+use j3c.cmd.webhot.WebHot;
+use j3c.dist.web.pushJson;
+
+/// The page's side of `--hot`, served and never shipped, and the page there is until a first build is good.
+const DEV_JS = @embed("../../../j3c/web/j3dev.js");
+const WAIT_HTML: string = "<!DOCTYPE html><meta charset=utf-8><title>j3c</title><link rel=icon href=\"data:,\"><body style=\"background:#101014\"><script type=module>import{follow}from'/__j3/dev.js';follow('',null)</script>";
+
+const USAGE: string = "usage: j3c -e web serve DIR [--port N]\n       j3c -e web run DIR [--frames N] [--screenshot F] [--headless] [--secs N] [--port N]\n";
+const HELP: string = "  serve   serve DIR (a built target/web) on 127.0.0.1 until Ctrl+C\n  run     serve DIR and run it: in the default browser, or with --headless in an unseen Edge, Chrome or\n          Chromium (J3_BROWSER=path for another, Firefox too). Output streams here; the exit code is the program's.\n  --frames N, --screenshot F   as `j3c run`\n  J3_WEB_ENV=A,B   the program also gets these variables (else only J3_* and SDL_*)\n  --secs N   --headless gives up after N seconds (default 120; exit 124)\n";
+
+/// What a run of a site wants.
+pub struct WebRun {
+    /// The folder with `index.html`.
+    dir: string;
+    headless: bool = false;
+    /// 0: the first free port from 8790, so a game's saves (kept per address) are there again next time.
+    port: int = 0;
+    secs: int = 120;
+    /// Serve only: no browser, until Ctrl+C.
+    serve: bool = false;
+    /// `--hot`: builds the site again after edits; open pages follow.
+    hot: Option<&WebHot>;
+}
 
 /// `j3c -e web ...`: the exit code.
-pub fn webCmd(rest: []string): int { return diag.notPortedCmd("-e web"); } // STUB EDDEV
+pub fn webCmd(rest: []string): int {
+    if rest.len == 0 || rest[0] == "--help" || rest[0] == "-h" {
+        out(USAGE);
+        out(HELP);
+        return if rest.len == 0 { 1 } else { 0 };
+    }
+    let mem = Arena.create(1 << 16);
+    defer mem.destroy();
+    let o = WebRun { dir: ".", serve: rest[0] == "serve", hot: Option.None };
+    if !o.serve && rest[0] != "run" { return bad("unknown command", rest[0], &mem); }
+    let i = 1;
+    while i < rest.len {
+        let a = rest[i];
+        let v = if i + 1 < rest.len { rest[i + 1] } else { "" };
+        if a == "--headless" {
+            o.headless = true;
+        } else if a == "--frames" || a == "--secs" || a == "--port" {
+            let n = match parseInt(v, 10) { Option.Some(x) { x } Option.None { 0 } };
+            if n < 1 { return bad("a positive whole number is needed after", a, &mem); }
+            if a == "--frames" { sys.setenv("J3_FRAMES", v); } else if a == "--secs" { o.secs = n; } else { o.port = n; }
+            i += 1;
+        } else if a == "--screenshot" {
+            if v.len == 0 { return bad("a file is needed after", a, &mem); }
+            sys.setenv("J3_SCREENSHOT", v);
+            i += 1;
+        } else if startsWith(a, "-") {
+            return bad("unknown option", a, &mem);
+        } else {
+            o.dir = a;
+        }
+        i += 1;
+    }
+    if !fsx.isFile(path.join(o.dir, "index.html", &mem)) {
+        return bad("no index.html (build the project with `j3c build --target web`, then give its target/web) in", o.dir, &mem);
+    }
+    return runSite(&o, &mem);
+}
+
+fn bad(what: string, a: string, mem: &Arena): int {
+    err(Text.new(mem).add("j3c -e web: ").add(what).add(" `").add(a).add("`\n").add(USAGE).str());
+    return 1;
+}
+
+/// One open connection: what arrived of its request so far.
+struct Client {
+    conn: Conn;
+    buf: Text;
+    open: bool;
+    /// A page waiting for `--hot` news: its answer never ends.
+    news: bool;
+}
+
+struct Server {
+    o: &WebRun;
+    /// This server's addresses, `127.0.0.1:PORT` and `localhost:PORT`.
+    origin: string;
+    local: string;
+    /// Where `J3_SCREENSHOT` and `J3_CAPTURE` go here, and their names on the page.
+    shot: string;
+    capture: string;
+    /// -1 while the program runs.
+    code: int;
+}
+
+const SHOT_NAME: string = "/j3-screenshot.png";
+const CAPTURE_NAME: string = "/j3-capture.png";
+
+/// Serve `o.dir` and run it in a browser; the program's exit code, 124 when `--headless` ran out of time.
+pub fn runSite(o: &WebRun, mem: &Arena): int {
+    let l = Listener {};
+    let port = if o.port > 0 { o.port } else { 8790 };
+    while l.fd < 0 {
+        match tcp.listen(port) {
+            Result.Ok(x) { l = x; }
+            Result.Err(_) {
+                if o.port > 0 || port > 8890 {
+                    err(Text.new(mem).fmt(`error: cannot listen on 127.0.0.1:{port}`).add("\n").str());
+                    return 1;
+                }
+                port += 1;
+            }
+        }
+    }
+    defer l.close();
+    let origin = Text.new(mem).fmt(`127.0.0.1:{port}`).str();
+    let s = Server { o: o, origin: origin, local: Text.new(mem).fmt(`localhost:{port}`).str(), shot: sys.env("J3_SCREENSHOT"), capture: sys.env("J3_CAPTURE"), code: -1 };
+    let url = Text.new(mem).add("http://").add(origin).add("/").str();
+    let profile = "";
+    let browser: Option<Child> = Option.None;
+    if o.serve {
+        out(Text.new(mem).add("serving ").add(o.dir).add(" at ").add(url).add("  (Ctrl+C stops)\n").str());
+    } else if o.headless {
+        let t = Text.new(mem).add(io.tempRoot());
+        profile = t.fmt(`/j3-web-{sys.getpid()}`).str();
+        match headlessBrowser(url, profile, mem) {
+            Result.Ok(c) { browser = Option.Some(c); }
+            Result.Err(e) {
+                err(Text.new(mem).add("error: ").add(e).add("\n").str());
+                return 1;
+            }
+        }
+    } else if hotOn(o) {
+        // the browser opens when no page of an earlier run is back by then (`serveUntilExit`)
+        err(Text.new(mem).add("j3c: live at ").add(url).add("  (edits show up there; Ctrl+C stops)\n").str());
+    } else {
+        err(Text.new(mem).add("j3c: running at ").add(url).add("  (Ctrl+C stops)\n").str());
+        openUrl(url, mem);
+    }
+    serveUntilExit(&s, &l, &browser, url, mem);
+    match browser {
+        Option.Some(c) {
+            c.killTree(sys.SIGKILL);
+            c.wait();
+            // the browser's files stay locked for a moment after it
+            for _ in 0..20 {
+                fsx.removeTree(profile, mem);
+                if !fsx.isDir(profile) { break; }
+                sys.sleepMs(100);
+            }
+        }
+        Option.None {}
+    }
+    if s.code < 0 {
+        if hotOn(o) { return 0; }
+        err(Text.new(mem).fmt(`error: the program did not end in {o.secs} s (--frames N ends a game; J3_WEB_SECS=N waits longer)`).add("\n").str());
+        return 124;
+    }
+    return s.code;
+}
+
+fn hotOn(o: &WebRun): bool { return match o.hot { Option.Some(_) { true } Option.None { false } }; }
+
+/// Tell every page what `--hot` knows.
+fn tell(h: &WebHot, clients: []Client, mem: &Arena) {
+    let t = Text.new(mem).add("data: ").add(h.state(mem)).add("\n\n").str();
+    for i in 0..clients.len {
+        let c = &clients[i];
+        if c.open && c.news && !c.conn.writeAll(t as []u8) { c.conn.close(); c.open = false; }
+    }
+}
+
+/// Look for edits, build, tell the pages.
+fn follow(h: &WebHot, clients: []Client, now: int, mem: &Arena) {
+    if h.changed(now) {
+        h.busy = true;
+        tell(h, clients, mem);
+        h.rebuild();
+        h.busy = false;
+        tell(h, clients, mem);
+    } else if h.restyled() {
+        tell(h, clients, mem);
+    }
+    mem.rewind(0);
+}
+
+fn serveUntilExit(s: &Server, l: &Listener, browser: &Option<Child>, url: string, mem: &Arena) {
+    let clients = mem.alloc::<Client>(64);
+    for i in 0..64 { clients[i] = Client { conn: Conn {}, buf: Text.new(mem), open: false, news: false }; }
+    let chunk = mem.alloc::<u8>(1 << 16);
+    let start = sys.monotonicMs();
+    let last = start;
+    let req = Arena.create(1 << 20);
+    defer req.destroy();
+    let looked = start;
+    // a page left open by an earlier run asks again about once a second: use it instead of one more tab
+    let opensAt = if hotOn(s.o) && !s.o.headless { start + 1500 } else { -1 };
+    while s.code < 0 {
+        let busy = false;
+        let slot = -1;
+        for i in 0..64 {
+            let c = &clients[i];
+            if !c.open { slot = i; continue; }
+            if netsys.waitFd(c.conn.fd, false, 0) == netsys.TIMEOUT { continue; }
+            busy = true;
+            let n = c.conn.read(chunk);
+            if n > 0 { c.buf.pushBytes(chunk[0..n]); }
+            let done = n <= 0 || (!c.news && answer(s, c, &req));
+            req.rewind(0);
+            if c.news { opensAt = -1; }
+            if done { c.conn.close(); c.open = false; }
+        }
+        if slot >= 0 && netsys.waitFd(l.fd, false, 0) == 1 {
+            match l.accept() {
+                Result.Ok(conn) {
+                    conn.setTimeout(10000);
+                    clients[slot].conn = conn;
+                    clients[slot].buf.clear();
+                    clients[slot].open = true;
+                    clients[slot].news = false;
+                    busy = true;
+                }
+                Result.Err(_) {}
+            }
+        }
+        let now = sys.monotonicMs();
+        match s.o.hot {
+            Option.Some(h) {
+                if now - looked >= 100 {
+                    follow(h, clients, now, &req);
+                    looked = sys.monotonicMs();
+                }
+            }
+            Option.None {}
+        }
+        if opensAt >= 0 && now >= opensAt {
+            opensAt = -1;
+            openUrl(url, mem);
+        }
+        if busy { last = now; continue; }
+        match *browser {
+            Option.Some(c) {
+                if now - start > s.o.secs * 1000 { break; }
+                // what the browser prints is not the program's, but a full pipe would stop it
+                c.tryRead(chunk);
+                c.tryReadErr(chunk);
+            }
+            Option.None {}
+        }
+        sys.sleepMs(if now - last < 2000 { 1 } else { 15 });
+    }
+    for i in 0..64 { if clients[i].open { clients[i].conn.close(); } }
+}
+
+/// Answer the request in `c.buf` when all of it is there; true when the connection is finished.
+fn answer(s: &Server, c: &Client, mem: &Arena): bool {
+    let all = c.buf.str();
+    let h = find(all, "\r\n\r\n");
+    if h < 0 { return all.len > 65536; }
+    let head = all[0..h];
+    let body = all[h + 4..all.len];
+    let want = match parseInt(header(head, "content-length", mem), 10) { Option.Some(n) { n } Option.None { 0 } };
+    if want > 256 << 20 { return reply(c, "413 Content Too Large", "text/plain", "", mem); }
+    if body.len < want { return false; }
+    let sp = find(head, " ");
+    let post = sp == 4 && head[0..4] == "POST";
+    if !post && !(sp == 3 && head[0..3] == "GET") { return reply(c, "405 Method Not Allowed", "text/plain", "", mem); }
+    let rest = head[sp + 1..head.len];
+    let e = find(rest, " ");
+    if e < 0 { return reply(c, "400 Bad Request", "text/plain", "", mem); }
+    let target = rest[0..e];
+    let q = find(target, "?");
+    let query = if q < 0 { "" } else { target[q + 1..target.len] };
+    let p = if q < 0 { target } else { target[0..q] };
+    // Only pages of this server: another site may not read the program's environment or post a file.
+    let host = header(head, "host", mem);
+    let from = header(head, "origin", mem);
+    if (host != s.origin && host != s.local) || (from.len > 0 && from != Text.new(mem).add("http://").add(host).str()) {
+        return reply(c, "403 Forbidden", "text/plain", "", mem);
+    }
+    if startsWith(p, "/__j3/") { return api(s, c, p[6..p.len], query, body[0..want], mem); }
+    let rel = if p == "/" { "index.html" } else { p[1..p.len] };
+    match unescape(rel, mem) {
+        Option.Some(f) {
+            let file = path.join(s.o.dir, f, mem);
+            if fsx.isFile(file) {
+                match io.readFile(file, mem) {
+                    Result.Ok(b) { return reply(c, "200 OK", mime(f), b as string, mem); }
+                    Result.Err(_) {}
+                }
+            }
+        }
+        Option.None {}
+    }
+    if p == "/" && hotOn(s.o) { return reply(c, "200 OK", "text/html; charset=utf-8", WAIT_HTML, mem); }
+    return reply(c, "404 Not Found", "text/plain", "", mem);
+}
+
+/// The questions only a `--hot` page has; None for any other.
+fn hotApi(h: &WebHot, c: &Client, what: string, query: string, mem: &Arena): Option<bool> {
+    if what == "dev.js" { return Option.Some(reply(c, "200 OK", "text/javascript; charset=utf-8", DEV_JS, mem)); }
+    if what == "news" {
+        c.news = true;
+        let t = Text.new(mem).add("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\nretry: 500\ndata: ");
+        return Option.Some(!c.conn.writeAll(t.add(h.state(mem)).add("\n\n").str() as []u8));
+    }
+    if what == "style" {
+        let f = match unescape(query, mem) { Option.Some(q) { h.styleFile(q) } Option.None { "" } };
+        if f.len == 0 { return Option.None; }
+        match io.readFile(f, mem) {
+            Result.Ok(b) { return Option.Some(reply(c, "200 OK", "text/plain", b as string, mem)); }
+            Result.Err(_) {}
+        }
+    }
+    return Option.None;
+}
+
+fn api(s: &Server, c: &Client, what: string, query: string, body: string, mem: &Arena): bool {
+    if what == "env" { return reply(c, "200 OK", "application/json", pageEnv(s, mem), mem); }
+    match s.o.hot {
+        Option.Some(h) { match hotApi(h, c, what, query, mem) { Option.Some(done) { return done; } Option.None {} } }
+        Option.None {}
+    }
+    if what == "log" {
+        sys.write(if query == "fd=2" { 2 } else { 1 }, body.ptr as ptr, body.len);
+    } else if what == "file" {
+        // the two files a run can ask for, nowhere else
+        let to = "";
+        if contains(query, "j3-screenshot") { to = s.shot; } else if contains(query, "j3-capture") { to = capturePath(s.capture); }
+        if to.len > 0 {
+            match fsx.writeFile(to, body as []u8, mem) {
+                Result.Ok(_) {}
+                Result.Err(e) { err(Text.new(mem).add("error: ").add(to).add(": ").add(e).add("\n").str()); }
+            }
+        }
+    } else if what == "exit" {
+        s.code = match parseInt(if startsWith(query, "code=") { query[5..query.len] } else { "" }, 10) { Option.Some(n) { n } Option.None { 1 } };
+        // `serve` and `--hot` go on: the page can be loaded again
+        if hotOn(s.o) { err(Text.new(mem).fmt(`j3c: the program ended ({s.code}); an edit or a reload starts it again`).add("\n").str()); }
+        if s.o.serve || hotOn(s.o) { s.code = -1; }
+    } else {
+        return reply(c, "404 Not Found", "text/plain", "", mem);
+    }
+    return reply(c, "200 OK", "text/plain", "", mem);
+}
+
+fn reply(c: &Client, status: string, kind: string, body: string, mem: &Arena): bool {
+    let t = Text.new(mem).add("HTTP/1.1 ").add(status).add("\r\nContent-Type: ").add(kind).add("\r\nContent-Length: ");
+    t.pushInt(body.len);
+    // always the files of the last build
+    t.add("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    if c.conn.writeAll(t.str() as []u8) && body.len > 0 { c.conn.writeAll(body as []u8); }
+    return true;
+}
+
+/// The value of header `name` (lower case) in `head`, "" without it.
+fn header(head: string, name: string, mem: &Arena): string {
+    let at = 0;
+    while at < head.len {
+        let e = find(head[at..head.len], "\r\n");
+        let line = if e < 0 { head[at..head.len] } else { head[at..at + e] };
+        if line.len > name.len && line[name.len] == ':' {
+            let same = true;
+            for i in 0..name.len {
+                let b = line[i];
+                if b >= 'A' && b <= 'Z' { b = b + 32; }
+                if b != name[i] { same = false; }
+            }
+            if same {
+                let v = name.len + 1;
+                while v < line.len && line[v] == ' ' { v += 1; }
+                return line[v..line.len];
+            }
+        }
+        if e < 0 { break; }
+        at += e + 2;
+    }
+    return "";
+}
+
+/// URL path `s` with its `%XX` decoded; None when it leaves the folder (`..`, a drive, an absolute path).
+pub fn unescape(s: string, mem: &Arena): Option<string> {
+    let t = Text.new(mem);
+    let i = 0;
+    while i < s.len {
+        if s[i] == '%' {
+            if i + 2 >= s.len { return Option.None; }
+            match parseInt(s[i + 1..i + 3], 16) {
+                Option.Some(n) { t.push(u8(n)); }
+                Option.None { return Option.None; }
+            }
+            i += 3;
+        } else {
+            t.push(s[i]);
+            i += 1;
+        }
+    }
+    let r = t.str();
+    if r.len == 0 || r[0] == '/' || contains(r, "..") || contains(r, ":") || contains(r, "\\") || contains(r, "\0") { return Option.None; }
+    return Option.Some(r);
+}
+
+fn mime(f: string): string {
+    if endsWith(f, ".html") { return "text/html; charset=utf-8"; }
+    if endsWith(f, ".js") { return "text/javascript; charset=utf-8"; }
+    if endsWith(f, ".json") { return "application/json"; }
+    if endsWith(f, ".wasm") { return "application/wasm"; }
+    return "application/octet-stream";
+}
+
+/// `J3_CAPTURE=out.png:N` without the `:N`.
+fn capturePath(v: string): string {
+    let c = lastIndexOf(v, ":");
+    return if c > 0 { v[0..c] } else { v };
+}
+
+/// The environment the program gets: our `J3_*`, `SDL_*` and the names in `J3_WEB_ENV` (`A,B`), less what names a path or driver of this machine, with
+/// the screenshot and capture under names of the page's own file tree.
+fn pageEnv(s: &Server, mem: &Arena): string {
+    let t = Text.new(mem).add("{\"env\":{\"J3_PAGE\":\"1\"");
+    let env = proc.environ(mem);
+    for i in 0..env.len {
+        let eq = find(env[i], "=");
+        if eq < 1 { continue; }
+        let k = env[i][0..eq];
+        if !startsWith(k, "J3_") && !startsWith(k, "SDL_") && !listed(sys.env("J3_WEB_ENV"), k) { continue; }
+        let v = env[i][eq + 1..env[i].len];
+        if k == "SDL_VIDEODRIVER" || k == "SDL_AUDIODRIVER" || k == "J3_HIDDEN" || k == "J3_ROOT" || k == "J3_STDLIB" || k == "J3_CACHE" || k == "J3_BROWSER" || k == "J3_WASM_CLANG" { continue; }
+        if k == "J3_SCREENSHOT" { v = SHOT_NAME; }
+        if k == "J3_CAPTURE" { v = Text.new(mem).add(CAPTURE_NAME).add(v[capturePath(v).len..v.len]).str(); }
+        t.push(',');
+        pushJson(t, k);
+        t.push(':');
+        pushJson(t, v);
+    }
+    t.push('}');
+    match s.o.hot {
+        Option.Some(h) {
+            t.add(",\"build\":");
+            pushJson(t, h.build);
+        }
+        Option.None {}
+    }
+    return t.add("}").str();
+}
+
+/// `k` is one of the comma separated `names`.
+fn listed(names: string, k: string): bool {
+    let a = 0;
+    for i in 0..names.len + 1 {
+        if i < names.len && names[i] != ',' { continue; }
+        if names[a..i] == k { return true; }
+        a = i + 1;
+    }
+    return false;
+}
+
+/// The browser for `--headless`: `J3_BROWSER`, else the first Edge, Chrome or Chromium there is.
+fn findBrowser(mem: &Arena): string {
+    let given = sys.env("J3_BROWSER");
+    if given.len > 0 { return given; }
+    if sys.PLATFORM == sys.PLATFORM_WINDOWS {
+        let roots: [3]string = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
+        let files: [2]string = ["Microsoft\\Edge\\Application\\msedge.exe", "Google\\Chrome\\Application\\chrome.exe"];
+        for f in 0..2 {
+            for r in 0..3 {
+                let root = sys.env(roots[r]);
+                if root.len == 0 { continue; }
+                let p = Text.new(mem).add(root).add("\\").add(files[f]).str();
+                if fsx.isFile(p) { return p; }
+            }
+        }
+        return "";
+    }
+    let names: [5]string = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"];
+    for i in 0..5 {
+        let p = proc.findProgram(names[i], mem);
+        if p.len > 0 { return p; }
+    }
+    return "";
+}
+
+fn headlessBrowser(url: string, profile: string, mem: &Arena): Result<Child, string> {
+    let bin = findBrowser(mem);
+    if bin.len == 0 { return Result.Err("--headless needs Edge, Chrome or Chromium (or J3_BROWSER=path)"); }
+    match io.makeDirs(profile) {
+        Result.Ok(_) {}
+        Result.Err(_) { return Result.Err(Text.new(mem).add("cannot make ").add(profile).str()); }
+    }
+    let a = List<string>.new(mem);
+    a.push(bin);
+    if contains(bin, "firefox") {
+        a.push("--headless");
+        a.push("--no-remote");
+        a.push("--profile");
+        a.push(profile);
+    } else {
+        a.push("--headless=new");
+        a.push("--no-first-run");
+        a.push("--no-default-browser-check");
+        // software GL: the same picture on every machine, and it works without a GPU
+        a.push("--enable-unsafe-swiftshader");
+        a.push("--use-angle=swiftshader");
+        a.push("--autoplay-policy=no-user-gesture-required");
+        a.push("--window-size=1280,720");
+        // Chrome's sandbox needs what containers do not give; the page is our own build
+        if sys.PLATFORM == sys.PLATFORM_LINUX { a.push("--no-sandbox"); }
+        a.push(Text.new(mem).add("--user-data-dir=").add(profile).str());
+    }
+    a.push(url);
+    match proc.startWith(a.items[0..a.len], a.items[0..0], StartOpts { group: true, parentDeathSignal: sys.SIGKILL }, mem) {
+        Result.Ok(c) {
+            let ch = c;
+            ch.closeStdin();
+            return Result.Ok(ch);
+        }
+        Result.Err(_) { return Result.Err(Text.new(mem).add("cannot start ").add(bin).str()); }
+    }
+}
+
+/// Open `url` in the user's browser; nothing when that cannot be done (the address is printed).
+fn openUrl(url: string, mem: &Arena) {
+    let a = List<string>.new(mem);
+    if sys.PLATFORM == sys.PLATFORM_WINDOWS {
+        a.push("rundll32.exe");
+        a.push("url.dll,FileProtocolHandler");
+    } else {
+        a.push(if sys.PLATFORM == sys.PLATFORM_MACOS { "open" } else { "xdg-open" });
+    }
+    a.push(url);
+    match proc.run(a.items[0..a.len], "", mem) {
+        Result.Ok(_) {}
+        Result.Err(_) {}
+    }
+}

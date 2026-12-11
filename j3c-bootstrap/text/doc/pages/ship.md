@@ -81,6 +81,8 @@ Packages: list them in j3.toml and every release build writes them to target/dis
       /usr/share/applications/<name>.desktop   menu entry
       /usr/share/icons/hicolor/<N>x<N>/apps/<name>.png and /usr/share/pixmaps/<name>.png
   Install with `sudo apt install ./mygame_0.1.0_amd64.deb`; remove with `sudo apt remove mygame`.
+- web: with `--target web`, zip is target/dist/<name>-web.zip, a page for itch.io or any static host.
+  See `j3c doc web`.
 - apk: an Android package, debug-signed, for phones and emulators. See `j3c doc android`.
 - steam: comes from the `steam` package (add it under [dependencies]): Steam depot content per OS
   and scripts/app_build_<appid>.vdf in target/dist/steam/, configured by its [steam] table. Never

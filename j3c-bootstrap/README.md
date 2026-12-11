@@ -81,7 +81,7 @@ Stages, in order. A stage may use only the stages above it (`tools/layers.txt`, 
 5. `backend/bc`, `shader`, `devmode`, and the rest of `ui` and `project`. After this it can replace the Rust
    compiler for building games.
 6. The tools (`lsp`, `doc`, `mcp`, `scene`, `editor`, `dist`, `assets`, `textmate`). The LSP and MCP
-   servers, `j3c editor`, `-e android`, `-e web` and asset import are still stubs: `plans/06-deferred-tools.md`.
+   servers, `j3c editor`, `-e android` and asset import are still stubs: `plans/06-deferred-tools.md`.
 7. Switch (C6, done): this tree is `j3c`; `j3c/src/` is deleted (tag `rust-final` keeps it).
 
 How to test it: `tests/README.md`.

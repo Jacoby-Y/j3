@@ -24,7 +24,8 @@ j3.toml   (`j3c manifest --json [path]` prints the parsed file as JSON, every ta
     fast     strip bounds-check aborts, same as --fast
     target   one triple, or an array. Empty means the host.
              `run` uses the host triple. `build` emits each one,
-             to target/<triple>/<name> when there are several
+             to target/<triple>/<name> when there are several.
+             "web": a page in target/web/ (`j3c doc web`)
     cpu      CPU passed to clang, such as native
     clang    clang executable. Default clang
     flags    extra flags for clang. An array of strings
@@ -41,7 +42,8 @@ j3.toml   (`j3c manifest --json [path]` prints the parsed file as JSON, every ta
              zip    <name>-<os>-<arch>.zip, a <name>/ folder with the
                     program, the include list, and (Windows) the DLLs the
                     .exe imports or [link] libs names, found via [link] search
-                    or <cache>/sdl2-mingw/dll
+                    or <cache>/sdl2-mingw/dll. Web: <name>-web.zip, the
+                    page with index.html at the root
              deb    <pkg>_<version>_<arch>.deb (Linux targets): the folder
                     in /opt/<name>, a /usr/bin/<name> launcher that runs it
                     from ~/.local/share/<name> (so relative saves work), a

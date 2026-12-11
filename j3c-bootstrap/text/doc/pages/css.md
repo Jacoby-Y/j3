@@ -6,12 +6,15 @@ declarations print `warning: file:line:col: message` at startup and are skipped;
 
 Selectors   `*`  tag  `.class`  `tag.class`  descendant (space)  child `>`  `:hover :active :focus :focus-visible :focus-within :disabled :first-child :last-child :dragging :drop-target`
             `:nth-child(odd | even | N | An+B)`  `:not(a, .b, #c, :hover, [type=x])` (one compound per argument: no combinators, no nesting; specificity of the most
-            specific argument; `:nth-child` counts element siblings only, and a sibling change restyles those after it)  `[type="range"]`  `:root`  `#id` (an `id="x"` attribute, a static string; nothing looks elements up by id)  next sibling `a + b`
+            specific argument; `:nth-child` counts element siblings only, and a sibling change restyles those after it)  attributes `[name]` `[name="v"]` `~=` `|=` `^=` `$=` `*=`, with an `i` before the `]` for any case (below)  `:is(.a .b, #c)` and `:where()` (whole selectors, no `:has()` inside; `:where()` has no specificity)  `:root`  `#id` (an `id="x"` attribute, a static string; nothing looks elements up by id)  next sibling `a + b`
             and later sibling `a ~ b` (text and pseudo-element boxes are not siblings)  `::before` / `::after` (below). (`.a:hover > .b` shows
             a hover card or a submenu with no code: an ancestor's `:hover` matches while the pointer is inside it.)
             Specificity is the usual (ids, classes/pseudo-classes/attributes, tags/pseudo-elements); `li + li { border-top: 1px solid #fff }` is a
             separator list. A sibling rule restyles later siblings when a node changes, enters, leaves or moves: only the next one for a
             lone `+`, every later one for `~` or a chain (cost is the number of siblings after the change; no sibling rules, no cost).
+            Attributes are the ones in the markup: every `data-*` and `aria-*`, `type`, `id`, `class`, `name`, `title`, `role`, `for`, `placeholder`, `readonly`, `required`;
+            `[disabled]` `[checked]` `[open]` follow the state (`details[open]`). Not visible to selectors: `value`, `src`, `alt`, `href` and the
+            J3 ones. `data-state={expr}` restyles when the text changes (`.item[data-state="open"]`); without attribute selectors it costs nothing but the text.
             More: `:checked` (checkbox / radio, follows `bind:checked`: `input:checked + label`), `:open` (an open `<details>`), `:enabled` (= `:not(:disabled)`), `:placeholder-shown`
             (a text box with a `placeholder` and an empty value), `:empty` (no element child and no text but whitespace, Selectors 4: browsers
             still count whitespace; `::before` boxes do not count), `:nth-last-child()` / `:nth-of-type()` / `:nth-last-of-type()` (An+B like
@@ -43,8 +46,8 @@ Nesting     A style rule may hold style rules and `@media`: `.card { padding: 8p
             Up to 8 levels deep (a ninth warns and is skipped). A bad nested selector warns at its position and drops that nested rule only. Works in
             a component `<style>` (every joined rule is scoped like a flat one) and in theme.css. Each joined selector is an ordinary flat rule, so
             specificity is that of the joined selector (a browser gives `&` the specificity of `:is(parent list)`, the most specific of the list for
-            every part). Without `:is()` a parent with combinators (`.a .b`) takes `&` as the first thing (`&:hover`, `&.on > li`) or as the whole last part after a descendant space (`.dark &` is `.dark .a .b`, as in Sass; `.dark > &` and `.x + &` are dropped; it differs
-            from a browser's `:is()` only when `.dark`'s element sits inside the parent chain); `& + &` or `.x&` there warns and drops that nested rule. A one-compound parent allows `&` anywhere (`.x&` on `div` is `div.x`). Up to 64 joined selectors per rule.
+            every part). `&` works anywhere: where gluing the text would change the meaning (`.dark &`, `.x > &`, `& + &` on a parent like `.a .b`) the
+            parent is taken as `:is(parent)`, as in a browser. Up to 64 joined selectors per rule.
 At-rules    `@font-face { font-family: "Ui"; src: url("../assets/font.ttf"); }` (url relative to the CSS
             file). `@media [screen|all|only] [and] (min-width: 600px) and (max-height: 400px) { rules }`: px bounds of the
             window's width and height joined by `and`, `not` in front, alternatives with `,` or `or`, and `(prefers-reduced-motion: reduce | no-preference)` /
@@ -54,18 +57,17 @@ At-rules    `@font-face { font-family: "Ui"; src: url("../assets/font.ttf"); }` 
 Inline      `style:width={px}` / `style:color="{c}"` on an element (`j3c doc j3ui`, Dynamic style): beats every rule, transitions like one.
 Variables   `--x: value` on any selector (`:root` for a theme, a class or component for a subtree), inherited by
             descendants and read with `var(--x)` or `var(--x, fallback)` (the fallback can hold another `var()`).
-            A value is one color, length, number, angle (`90deg`, `0.5turn`), a time (ms/s, read as milliseconds) or a `var()` of another
-            variable of the same element. Undefined with no fallback, or a type that does not fit the property, makes
+            A value is anything, as in a browser: a color, length or `calc()`, a whole shadow, gradient, font list, easing or transition
+            (`--shadow: 0 2px 8px #0008`), or a piece of a value (`--brand: 220 50% 50%`, then `hsl(var(--brand) / 40%)`). Undefined with no fallback, or a type that does not fit the property, makes
             the declaration not apply (inherited or initial value); a cycle is invalid. A page tunes a component from
             outside: `gap: var(--section-gap, 8px)` in the component, `.page { --section-gap: 16px }` around it.
             `var()` also works inside compound values: gradient stops and positions (`linear-gradient(var(--a), var(--b) 50%)`),
             `box-shadow` / `text-shadow` colors and lengths, `color-mix()` arguments, the `border` / `outline` shorthands, `padding`
             and the other box shorthands. The cascade substitutes the variables and parses the result once per computed style,
             so a theme flip (a class on `:root`, `prefers-color-scheme`) restyles once, then idle frames cost nothing. A
-            variable holds a color, length, `%` or number there (a time such as `200ms`, `calc()` and keywords other than `auto` cannot be
-            written back, so `transition: color var(--t)` does not apply); an undefined one without fallback, or a typo in the value,
+            variable can hold any text there (`transition: color var(--t)`, `font: var(--body)`); an undefined one without fallback, or a typo in the value,
             drops the whole declaration and warns once, at its place in the sheet. Not in `style:` text (a
-            warning); in `@keyframes` it is resolved per element (see `animation`), and a custom property cannot itself be a compound value (`--shadow: 0 0 4px red` is invalid; use one variable per color or length).
+            warning); in `@keyframes` it is resolved per element (see `animation`).
             Not in `style:` (no `style:--x`). Built-in: `--j3-tooltip-delay` (title and custom hover-card delay).
 @property   `@property --p { syntax: '<percentage>'; inherits: false; initial-value: 0%; }` gives a custom property a type, so it can
             transition and animate. `syntax` is one of '<color>' '<length>' '<number>' '<percentage>' '<length-percentage>' '<angle>' '<url>' or '*'
@@ -100,21 +102,26 @@ Units       px  %  ms  s  fr  vw vh vmin vmax (of the window, in logical px)  em
 Functions   `calc()` with `+ - * /`, `min()`, `max()`, `clamp(lo, v, hi)` on lengths of mixed px, % and viewport units
             (`width: calc(100% - 2 * 16px)`, `padding: clamp(8px, 2vw, 24px)`). `+ -` need spaces and one dimension,
             `*` and `/` need a number on one side (`calc(10px + 5)` and `calc(10px * 2px)` warn at startup). Only on
-            width, height, min-width, min-height, max-width, max-height, margin, padding, gap, left/right/top/bottom and font-size (there `%` and
-            `em` are of the parent's size; not radius or border width, those warn). A `%` resolves against the containing block like the plain `%`; with no basis
+            width, height, min-width, min-height, max-width, max-height, margin, padding, gap, left/right/top/bottom, font-size (there `%` and
+            `em` are of the parent's size), gradient stops, `translate*()` and, when it comes to one unit (`calc(var(--r) - 2px)`), border-radius and the other plain lengths. A `%` resolves against the containing block like the plain `%`; with no basis
             (an auto-height parent), a divide by zero or an overflow it falls back to `auto`. No transition on them (a change snaps).
             A viewport unit relays out the whole page on every resize.
-Cascade     specificity then source order; a scoped rule counts one extra class, so it beats a global
+Cascade     `!important` first (over `style:` too; not in `@keyframes`, where it is ignored), then specificity, then source order; a scoped rule counts one extra class, so it beats a global
             rule of the same shape. `inherit`, `initial`, `unset`, `revert` and `all: <keyword>` work anywhere (also in
             `style:`; not in `@keyframes`, where they warn). `unset` is `inherit` for the properties below, else `initial`; `revert`
             rolls back to the tag defaults (`strong { font-weight: revert }` is bold), else `unset` (in `style:` always `unset`);
             `revert-layer` is the same as `revert` (no layers). `all` skips custom properties; on a custom property `initial` is the
             registered initial-value or invalid (so a `var()` fallback applies). These inherit: color font-size font-weight
             font-family text-align line-height accent-color white-space overflow-wrap user-select text-shadow text-stroke-*
-            letter-spacing word-spacing text-transform text-indent font-variant-numeric font-style text-decoration cursor.
+            letter-spacing word-spacing text-transform text-indent font-variant-numeric font-style text-decoration cursor caret-color border-collapse border-spacing.
+Aliases     Other spellings of the same thing work: `background-color` (also in `transition`), the logical ones as left-to-right text has them (`margin-inline`,
+            `padding-block`, `inset-inline`, `border-inline-start`, `inline-size`, `border-start-start-radius`, ..., `text-align: start | end`), `grid-gap`,
+            `flex-flow`, `place-content` and the `-webkit-` / `-moz-` forms of properties listed here. Accepted and without effect, so pasted CSS
+            prints no noise: `will-change`, `appearance`, `contain`, `touch-action`, `color-scheme`, `text-rendering`, `font-smoothing` and the like.
 
 Layout
-  display            block (div etc.), inline (span, small), inline-block (an atomic box in the line), flex, grid, none, contents (see below)
+  display            block (div etc.), inline (span, small), inline-block (an atomic box in the line), flex, grid, none, contents (see below);
+                     a `<table>` and its parts have their own layout (Tables, below), there is no `display: table`
   position           static, relative, absolute (left right top bottom inset, px or %; against the nearest positioned
                      ancestor), fixed (against the window, drawn past the ancestors' `overflow` clips and transforms,
                      ignoring their scroll; an overlay's home), sticky (in flow; `top: Npx` pins it under the top of the nearest
@@ -133,7 +140,7 @@ Layout
                      and its parts, filter, z-index, ...) runs on a box it is a context, a color or background one is not.
                      `order` still orders flex items within the in-flow part.
   isolation          auto | isolate (a stacking context without any other effect)
-  flex               flex-direction, `flex: n` (grow n, zero basis unless flex-basis is set; `flex-grow: n` is the same), gap, row-gap, column-gap, justify-content
+  flex               flex-direction, `flex: n | none | auto | <grow> [<shrink>] [<basis>]` (`flex: 1` is `1 1 0`; `flex-grow` alone keeps the basis), gap, row-gap, column-gap, justify-content
                      (flex-start flex-end center space-between space-around space-evenly), align-items (stretch flex-start
                      flex-end center baseline), min-* auto rule, `flex-wrap: nowrap | wrap | wrap-reverse` (a definite main size:
                      an item that would overflow starts the next line; `gap` is the column gap, `row-gap` the row gap;
@@ -148,7 +155,7 @@ Layout
                      order: integer (default 0), stable for ties; controls layout, paint and hit order, including wrapped
                      rows. Source/selector/event/Tab order is unchanged. Ordinary ordered subtrees paint in linear time;
                      each canvas-containing ordered child replays generated source slots (large ordered canvas lists can
-                     cost quadratic time). Numeric flex remains the grow shorthand; multi-value flex is unsupported.
+                     cost quadratic time).
   grid               grid-template-columns / grid-template-rows: tracks `100px`, `25%`, `2em`, `1fr`, `auto` (its max-content), `max-content` (the same), `minmax(min, max)` (min: length, %, auto;
                      max: length, %, fr, auto), `repeat(n, ...)`, and as the whole value `repeat(auto-fill | auto-fit, <track>...)`: as many repetitions
                      as fit the content width (at least one; auto-fit then collapses the tracks no item uses, so the rest stretch). A repeated
@@ -158,8 +165,8 @@ Layout
                      gap and row-gap (also across spans). Items: grid-column / grid-row `<start> [/ <end>]` and `-start` / `-end`, each `auto`, a
                      line number (1 first, -1 the last line of the explicit grid) or `span N`; items fill the next free cell in source order
                      (sparse; `dense` goes back for holes and rescans from the start for each item, so it is quadratic in a huge grid), after the ones with fixed places; `order` is not used. A grid with no column list
-                     has one `1fr` column. An `auto` track is its items' max-content (it does not shrink, and does not stretch to fill the
-                     width); an item over several tracks adds what they lack evenly to the content-sized ones.
+                     has one `1fr` column. An `auto` track is its items' max-content (it does not shrink). When the grid has room left and
+                     `justify-content` / `align-content` are not set, the `auto` tracks share it, so `display: grid; place-items: center` centers in both axes; an item over several tracks adds what they lack evenly to the content-sized ones.
                      `grid-template-areas: "head head" "side main"` names rectangles of cells (`.` is an empty cell; a row of another length
                      or an area that is not one rectangle warns and drops the declaration); they make that many tracks explicit (tracks past the
                      template list are sized by `grid-auto-*`, a grid with areas and no column list has `auto` columns). `grid-area: main`
@@ -171,8 +178,16 @@ Layout
                      centers or pushes it in its area on that axis. `justify-content` / `align-content` (start end center space-between
                      space-around space-evenly) place the tracks when they are smaller than the grid box (a definite width or height); `fr`
                      tracks fill it instead, and with no definite size nothing moves. Not done: named lines (only areas),
-                     `min-content` / `max-content` / `fit-content()` as tracks, `grid-template` / `grid` shorthands, `subgrid`, masonry, `style:` on
-                     any grid property, auto rows stretching to a taller grid.
+                     `min-content` / `fit-content()` as tracks, `grid-template` / `grid` shorthands, `subgrid`, masonry, `style:` on
+                     any grid property.
+  tables             `<table>` with `<caption>`, `<thead>` / `<tbody>` / `<tfoot>`, `<tr>`, `<th>` / `<td>` (`colspan`, `rowspan`). Columns are as wide as
+                     their cells want, shrink to the longest word when the table is squeezed, and share spare width like a browser's
+                     (`width` in px or % on a cell sets its column; `table-layout: fixed` reads the first row only). The table is as wide as its
+                     columns unless it has a `width`. Cells center their content vertically, `vertical-align: top | bottom` moves it (on the cell, the
+                     row with `inherit`; `baseline` is `top`). `border-spacing: x [y]` (0 here, 2px in a browser) and `border-collapse: collapse` (neighbours
+                     share one border: the cell's beats the table's). Rows and groups are real boxes: give them backgrounds, borders and `:hover`.
+                     Not done: `<colgroup>`, `caption-side`, `display: table*` on other elements, `empty-cells`; the caption is inside the table's own
+                     background and border, and a `rowspan` cell is under the background of the later rows. Thousands of rows: a `virtual` list or `grid={..}`.
   display: contents  the element has no box and its children become items of the parent `display: grid`. A header and every
                      keyed `{#each}` row can be `display: contents` children of one grid, so they share its columns:
                      `.t { display: grid; grid-template-columns: 1fr 140px 100px; } .t > .head, .t > .row { display: contents; }`.
@@ -182,6 +197,8 @@ Layout
   box                width height min-width min-height max-width max-height (lengths, %, calc; max defaults to none),
                      padding, margin (1 to 4 values), border,
                      box-sizing
+  clipping           an element that clips both axes cuts its content along its `border-radius` (inside the border), so a cover image follows the
+                     card's corners. Costs a shader test per rounded clip, no extra layer.
   scrolling          overflow-x / overflow-y / overflow (`x [y]`): visible hidden clip auto scroll. Each axis clips on
                      its own (`overflow-x: clip` cuts left/right and lets content show above and below). As in a browser, a
                      `visible` axis next to `hidden`, `auto` or `scroll` computes to `auto`, and `clip` next to those to
@@ -210,9 +227,11 @@ Paint
   background (hex, rgb(), rgba(), hsl(), hsla(), transparent, the 148 CSS color names), color,
   border / border-left / border-bottom / border-color,
   border-radius (1 or 4 values), opacity, font-size, font-weight (600+ is bold), font-family, text-align,
-  line-height, accent-color, `font: inherit`
+  line-height, accent-color, caret-color, `font: [style weight] size[/line-height] family` (or `inherit`)
   background / background-image: linear-gradient, radial-gradient, conic-gradient (angles in deg turn rad
-  grad or `to right`; stops with optional %; several layers, first on top; `background: layers, #color`),
+  grad, `to right` or `to top right`; stops with optional positions in %, px or `calc()`, two positions, and hints; `repeating-*` of each; radial:
+  `circle | ellipse`, `closest-side` and the other sizes or explicit radii, `at x y`; conic: `from <angle> at x y`; several layers, first on top;
+  `background: layers, #color` or the color in the last layer; `none` resets),
   box-shadow (comma list, `inset`, blur, spread; a bright colour with 0 offset is a glow),
   border-style: solid dashed dotted none (also in `border:`), border-image: a gradient (`border-image:
   linear-gradient(..) 1`, the slice is ignored) or a nine-slice image (`border-image: url(panel.png) 12 fill / 16px round`:
@@ -228,14 +247,14 @@ Paint
   background-repeat (repeat no-repeat repeat-x repeat-y space round, or two words) are comma lists that cycle over the layers,
   and the `background` shorthand takes the same layers (`background: url(a.png) center / 32px round, #123`, color last). A custom property can hold a `url()` (`--bg: url(a.png)`, then `background-image: var(--bg)`, in a layer list, in `border-image-source` and the `border-image` and `background` shorthands, and as a `var(--x, url(b.png))` fallback); the path is kept as written and resolved from the project root (the working directory) like every `url()` in a background or border image, whichever file declared the variable (only `@font-face` resolves against its sheet), and the image loads once per path however often a class flip swaps it. `var()` colors inside a layered background work.
   `round` rescales the tile to a whole number per axis, and an `auto` other axis follows to keep the aspect. Size, position and
-  repeat apply to url layers; a gradient layer always fills the box. At most 4096 tiles per box (more draws one). Tiles of
+  repeat apply to gradient layers too: `background: radial-gradient(#444 1px, transparent 1px) 0 0 / 16px 16px` is a dot grid. At most 4096 tiles per box (more draws one). Tiles of
   one texture share a draw call (a tiled frame is one draw; each url layer another). Paths are relative to the project root.
   image-rendering: auto | pixelated (inherited): nearest-neighbor sampling for `<img>`, url backgrounds and border images, so
   pixel art stays crisp. The filter is per texture, so one image drawn both ways in a frame flushes the batch at each switch
   object-fit: fill contain cover none scale-down, object-position (px %), on `<img>`
   image-tint: <color> (J3 extension) multiplies into `<img>`, url backgrounds and border images; transitions
   clip-path: inset(.. round ..) | circle() | ellipse() | polygon([evenodd,] ..), px or %; cuts paint, not hit testing
-  mask-image: linear-gradient(..) | radial-gradient(..): the gradient's alpha fades the box and its children
+  mask-image: any of the gradients: the gradient's alpha fades the box and its children
   backdrop-filter: none | blur(<nonnegative px>)   GL-only Gaussian blur of the pixels already painted behind
       the box, composited inside its border-radius before its own background and content. Use a translucent
       background for frosted glass. Unitless zero is accepted; multiple filters and other units are unsupported.
@@ -321,8 +340,7 @@ Text
                                            `bottom` sit against the top / bottom of the line box after the rest is placed and grow it when taller; the outermost `top` /
                                            `bottom` element is one box (its parts of different sizes keep one baseline, a nested raise moves within it).
                                            A shifted element's text, background box, text selection and hover follow it. Snaps in a
-                                           transition (no blending). Not on table cells (there are none). An atomic inline box is one of those tags:
-                                           `display: inline-block` is not a value here (the parser warns `invalid value 'inline-block' for 'display'`); a bare number
+                                           transition (no blending). On a table cell it places the content (Tables, above); a bare number
                                            such as `vertical-align: 5` warns the same way and is dropped
   box-decoration-break: slice | clone     not inherited; what a wrapped inline element's line pieces get. `slice` (default) splits one box over the lines;
                                            `clone` gives every piece its own padding, border, radius, shadow and background (see Inline boxes below)
@@ -463,7 +481,7 @@ Exit code is unchanged (`j3c check --strict` fails on any warning); `--json` add
 before (or the same line; no rule name = every rule). Silence in `j3.toml`: `[ui] lint = false` or `lint-off = ["never-matches", ...]`.
 
 Differences from a browser (design the CSS around these)
-- Images: `border-image` slices, width and outset follow CSS, but a `border-image` box takes its layout from `border-width` (not from `border-image-width`), `background-repeat: space` with `background-position` keeps the first tile at the position when one does not fit twice, a gradient layer ignores size, position and repeat, and `background-origin` and `-attachment` are not parsed (the shorthand takes no clip box either). Tile edges snap to whole pixels (no hairline seams). `image-rendering` knows `auto` and `pixelated` only.
+- Images: `border-image` slices, width and outset follow CSS, but a `border-image` box takes its layout from `border-width` (not from `border-image-width`), `background-repeat: space` with `background-position` keeps the first tile at the position when one does not fit twice, and `background-origin` and `-attachment` are not parsed (the shorthand takes no clip box either). Tile edges snap to whole pixels (no hairline seams). `image-rendering` knows `auto` and `pixelated` only.
 - Gamepad focus navigation reads untransformed layout boxes (`absX/absY/w/h`): `transform`, `translate` and `animate:flip` / `transition:fly` offsets are paint only and ignored, so move a thing by layout, not by transform, if the pad must find it where it looks.
 - `revert-layer` acts as `revert` (there are no cascade layers); `revert` in `style:` or a `var()` fallback acts as `unset`. A CSS-wide keyword is a whole value (`padding: 1px inherit` warns and is ignored), as in a browser.
 - A gamepad move shows `:focus-visible` and a mouse move hides it again (a browser keeps the ring); keyboard focus keeps the browser rule. Pad navigation is geometric, not DOM order (see Gamepad above).
@@ -479,17 +497,17 @@ Differences from a browser (design the CSS around these)
 - Whitespace between two elements is dropped (`<glyph /> <glyph />` has no gap, `<b>a</b> <i>b</i>` neither): put text between them (`/`) or write `&nbsp;`; a space inside text next to an element is kept.
 - `<glyph>` is not HTML: it is the runtime's input prompt (keycap or pad button drawn from a label table, no image files), chosen by the last-used device; `[type=key]` / `[type=pad]` are its styling hooks.
 - Drag and drop is the game's own: `draggable` + `on:drag*` / `on:drop` with a `drag-data` / `drag-id` payload and `:dragging` / `:drop-target` instead of HTML5 `DataTransfer`, `dragover` default prevention or `dropzone`; the drag ghost is a translucent copy of the source, not the browser's drag image.
-- `<progress>`, `<meter>`, `<details>`, `<summary>` and `<br>` are the small set above, not the browser's: no pseudo-elements for the fill (it uses `accent-color` or the `--j3-meter-*` custom properties, and the element's `background` is the track), no `<meter>` color keywords, no `[open]` attribute selector (use `:open`), no `name` accordion grouping, no disclosure triangle, and a closed `<details>` hides by `display: none` (no `content-visibility`, no find-in-page).
+- `<progress>`, `<meter>`, `<details>`, `<summary>` and `<br>` are the small set above, not the browser's: no pseudo-elements for the fill (it uses `accent-color` or the `--j3-meter-*` custom properties, and the element's `background` is the track), no `<meter>` color keywords, no `name` accordion grouping, no disclosure triangle, and a closed `<details>` hides by `display: none` (no `content-visibility`, no find-in-page).
 - `:has()` takes only simple relative arguments (one compound after `>`, `+`, `~` or nothing, comma lists; no nesting, no `.a .b`, not inside `:not()`), and a
   change that could flip it restyles the carrying element's whole subtree, not just the element; a `:has()` with a descendant argument on a big, busy root costs a restyle of everything below it.
 - Sizing limits apply to block, atomic inline, flex, grid and positioned boxes; min wins a conflicting max.
   Limits follow box-sizing. Percent heights require a definite containing
   height (grid rows follow the grid's definite height only with `fr` or `%` tracks); ordinary inline spans ignore sizes. Flex redistributes space after clamping.
-- No browser default styles: every margin and size is yours. Reset in theme.css: `* { margin: 0; padding: 0; box-sizing: border-box; }`. The only built-in styles are the few in the UA sheet (`j3.ui.uastyle`): `button` centres its text, `strong`/`b` are bold, `em`/`i` italic, `pre` keeps whitespace, `hr` is a 1px rule, `a` has a pointer cursor, `input[type=radio]` is round (`border-radius: 50%`, for its focus ring). Any author rule overrides them, a theme's `*` rule included (the tag defaults rank at specificity 0, so source order decides); a value set on a parent is inherited as usual (`pre` reaches a nested `code`).
+- No browser default styles: every margin and size is yours. Reset in theme.css: `* { margin: 0; padding: 0; box-sizing: border-box; }`. The only built-in styles are the few in the UA sheet (`j3.ui.uastyle`): `button` centres its text, `strong`/`b` are bold, `em`/`i` italic, `pre` keeps whitespace, `hr` is a 1px rule, `a` has a pointer cursor, `input[type=radio]` is round (`border-radius: 50%`, for its focus ring), `u`/`ins` and `s`/`del` have their line, `mark` is yellow, `sub`/`sup` are small and shifted, `cite`/`var` italic, `th` is bold and centred, `caption` centred. Any author rule overrides them, a theme's `*` rule included (the tag defaults rank at specificity 0, so source order decides); a value set on a parent is inherited as usual (`pre` reaches a nested `code`).
 - No margin collapsing: adjacent block margins add.
 - `vertical-align`: `middle` takes the x-height as half the parent's font size (not the font's real one), `text-top` /
-  `text-bottom` use the line-height box rather than the content area, and the property does nothing on blocks, flex or grid items (no table cells either).
-- No `<table>`/`<tr>`/`<td>` layout: shared columns are `display: grid` plus `display: contents` rows (above).
+  `text-bottom` use the line-height box rather than the content area, and the property does nothing on blocks, flex or grid items.
+- Space between two inline elements is one space, as in a browser (`<b>a</b> <i>b</i>`); in a flex or grid parent it is nothing.
 - Inline boxes (`span`, `small`, `::before`/`::after`; any `display: inline` element) take padding, border, margin and background,
   one box per line when the element wraps (`box-decoration-break: slice`, the default: the left padding, border and rounded corners only on the first
   piece, the right ones only on the last; `clone`: every piece gets the full padding, border, radius, shadow and its own background, gradient or image
@@ -500,12 +518,12 @@ Differences from a browser (design the CSS around these)
   a box over mixed left-to-right / right-to-left runs is one rectangle from its first to its last fragment on the line (fragments keep their
   logical order; padding sits at the logical start and end), and `background-clip: text`, `opacity` and `transform` on the span.
 - `margin: auto` centers a block with a width, flex, grid and absolute boxes.
-- Grid: only `grid-template-areas` names lines (`name-start` / `name-end`; no `[line-names]`), an unknown area name is `auto` (a browser makes an implicit line from it), `justify-self` / `align-self` `normal` and `self-start` are not parsed, and an `auto` track does not stretch to a taller grid (use `1fr`, or `justify-content` / `align-content` to place it).
+- Grid: only `grid-template-areas` names lines (`name-start` / `name-end`; no `[line-names]`), an unknown area name is `auto` (a browser makes an implicit line from it), and `justify-self` / `align-self` `normal` and `self-start` are not parsed.
 - `button` centres its text both ways (one of the built-in styles above). Checkbox, radio and range inputs are
   16x16, 16x16 and 129x16, a color input 44x24, other inputs and `select` 160x28, unless the CSS sets a size.
   Text, search, color and select inputs have no look of their own: give them a background, border and padding.
-- CSS nesting expands to flat rules at parse time (see Nesting above): specificity is per joined selector, not `:is()` of the parent list, and `&` after other parts of a selector needs a one-compound parent.
-- Not supported: `!important`, floats, `@layer`, container queries, `<canvas>` children
+- CSS nesting expands to flat rules at parse time (see Nesting above): specificity is per joined selector, not `:is()` of the parent list.
+- Not supported: floats, `@layer`, container queries, `<canvas>` children
   other than as an overlay (`position: absolute`).
 - Text is SDL_ttf at whole pixels (no kerning or subpixel positions) and bold is synthetic, so text
   differs a little from Chrome; boxes and colours match to 1 px.
@@ -527,7 +545,7 @@ Differences from a browser (design the CSS around these)
   turned box itself (a scissor on its bounding box plus an antialiased test in the shader), intersected with every outer clip; a clip on
   one axis (`overflow-x` alone) cuts only the two turned side edges. At most four such turned clips nest (a `filter`/`opacity` group
   counts the clips outside it too): the fifth falls back to its bounding box and prints one warning to stderr. Quarter turns and flips
-  stay plain scissors. A rounded `border-radius` does not round an `overflow` clip, turned or not. A `<canvas>` inside a rotated box is not rotated.
+  stay plain scissors, and so do clips without rounded corners. A `<canvas>` inside a rotated box is not rotated.
   A reversed transition restarts at full duration (no shortening); more than 16 properties in flight on one
   element snap; an animated custom property rebuilds the styles that read it from their rules each frame (`style:` overrides still win; a custom property declared on the same element as a whole `var()`, `--b: var(--a)`, follows, one declared on an ancestor keeps its value); values of `grid-template-*` and other list properties, and `var()` in another keyframe stop, do not follow it, and `@property` syntaxes with several types (`<length> | <color>`, `<integer>`) and `<image>` are not supported; `%` mixes with px in `@keyframes` only (a `transition` between px and `%` jumps, except translate), and not for border widths, radii or `font-size`; `canvas` mouse coordinates ignore transforms.
 - Text effects: shadows, glows and outlines draw copies of the text (a blur is about 70 copies at most), so keep them
@@ -538,8 +556,7 @@ Differences from a browser (design the CSS around these)
   case-insensitive. `color-mix(in srgb, A 30%, B)` follows CSS Color 5 (a missing percentage is 100 minus the other,
   a sum under 100 scales the alpha, premultiplied) but only the `srgb` space (no `oklab`, `srgb-linear`, hue methods). `hsl()` takes a bare number for saturation and lightness too (browsers want `%`; we accept both).
 - Gradients: stop colours may be `var()` or `color-mix()` (see Variables); at most 16 stops and 64 distinct
-  gradients per program; radial is a centred farthest-corner ellipse and conic is centred (size and `at`
-  words are skipped); `to top right` is a plain 45deg. A gradient `border-image` follows `border-radius`
+  gradients per program; they are mixed in sRGB (no `in oklch`). A gradient `border-image` follows `border-radius`
   (browsers drop the radius). Dashes restart on each side, so a corner may not land on a dash.
   Border styles (dashed, dotted) are not transitioned; gradients are (Motion, above).
 

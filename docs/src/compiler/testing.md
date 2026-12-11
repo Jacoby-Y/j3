@@ -53,4 +53,6 @@ It exits with 1 when they differ.
 
 `j3c run --hot` rebuilds and restarts the program when a `.j3` or `.j3ui` file changes. A failed build keeps the old program running. Scripts (`.j3s`) and `.j3ui` styles reload without a restart.
 
+With `--target web` the same happens to the page in your browser: it reloads after a rebuild, takes style edits in place, and shows build errors over the running program.
+
 More detail: `j3c doc testing`.

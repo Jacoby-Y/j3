@@ -20,6 +20,8 @@ Without `--headless` or those variables a run opens a real window. Any game run 
 On Windows, whose SDL offscreen driver has no GL, `--headless` sets `J3_HIDDEN=1` (a window that never shows)
 and `SDL_AUDIODRIVER=dummy` instead; set those two for a built `.exe` (also under `xvfb-run wine`).
 
+In a browser: `timeout 120 j3c run --target web --headless --frames 60 --screenshot shot.png` (`j3c doc web`).
+
 An Android package (`[emit] target` has an Android triple) runs on the host with `--host`: `j3c check --host`,
 `j3c run --host --headless --frames 60 --screenshot shot.png`. It ignores `[emit] target` only and builds in place
 (`j3c doc android`).
@@ -128,7 +130,7 @@ at that frame, with no window changes needed, and `inspect.text(&root.dom, id)` 
     root.dom.simKeys("text", "S+Left C+a Backspace")
                                    fake keyboard for the next frame: typed text and key names (Left Right
                                    Up Down Home End Backspace Delete Enter Escape Tab Space a c v x, `S+`
-                                   Shift, `C+` Ctrl). `examples/big_ui_test/src/sim.j3` scripts both from `UI_SIM`.
+                                   Shift, `C+` Ctrl; `on:keydown` handlers also see `A+` Alt, `M+` Meta and any key: `k`, `F5`). `examples/big_ui_test/src/sim.j3` scripts both from `UI_SIM`.
                                    These reach the Dom only; code reading `j3.game` (a canvas game, `j3.term.view`) needs:
     game.simKey(Key.Enter, true)   fake SDL input on the next `poll`, seen by `keyPressed`/`keyDown`/`keyReleased`
     game.simText("ls")             (`simKey(k, false)` releases), `textTyped`, `textComposing` + `textComposingCaret`
@@ -155,7 +157,8 @@ at that frame, with no window changes needed, and `inspect.text(&root.dom, id)` 
                                    (DESK_TEST=1), `speculative/14_ui_slots`, `j3c/stdlib/tests/testkit_test.j3`.
     hot reload                     only under `j3c run` (not headless captures): style edits apply in
                                    about 250 ms; `j3c run --hot` also rebuilds and restarts on markup, script and
-                                   .j3 edits (`app.hot(save, load)` keeps state). CSS warnings print at start.
+                                   .j3 edits (`app.hot(save, load)` keeps state); with
+                                   `--target web` the page in the browser follows. CSS warnings print at start.
 
 Scenes only (no game code): `j3c -e render --view iso --out shot.png`. More: `j3c doc recipes check`.
 Speed: the J3STATS line has fps, frame, draws; measure release builds (`j3c build --release`).

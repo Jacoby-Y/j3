@@ -57,3 +57,5 @@ target = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]
 ```
 
 Android has its own flow: see `j3c doc android`.
+
+For a browser, run `j3c setup --web` once, then `j3c run --target web` (add `--hot` while you work on it): see `j3c doc web`.

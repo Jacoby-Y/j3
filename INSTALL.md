@@ -112,6 +112,8 @@ Into `%LOCALAPPDATA%\j3` (or `J3_CACHE`), each archive checked against a sha256 
 | `toolchain\llvm-mingw-<ver>\` | llvm-mingw: `clang`, `lld`, `llvm-windres` and the x86_64 mingw sysroot (other architectures are deleted after unpacking) | about 530 MB |
 | `sdl2-mingw\` | SDL2, SDL2_image, SDL2_ttf, SDL2_mixer mingw kits, plus `dll\` (what runs and `dist` copy beside your game) | about 80 MB |
 
+For browser builds, `j3c setup --web` adds `toolchain\wasi-sdk-<ver>\` (a clang for WebAssembly: a 590 MB download, about 90 MB on disk). See `j3c doc web`.
+
 `j3c` finds them with no `PATH` changes. `j3c doctor` shows which clang it picked (`J3_CLANG`, then the llvm-mingw from `setup`, then `clang` on `PATH`) and what is missing. `j3c add` of a git dependency needs [Git for Windows](https://git-scm.com/download/win).
 
 Not on a Windows host yet: parallel builds and their cache, package tools (`j3c pkg`, `[dist_outputs]` from packages), and the LSP, MCP server and editor (stubs on every host for now).
@@ -134,6 +136,10 @@ This needs a mingw `clang` (and `x86_64-w64-mingw32-windres` for the icon and ma
 ## macOS
 
 No prebuilt binary. Building from source should work but has not been tried on a real Mac, and the macOS stdlib layer (`sys_macos.j3`) is partial: networking and `j3.proc` return errors. You'd need Xcode's command line tools (`clang`) and SDL2 from Homebrew (`brew install sdl2 sdl2_ttf sdl2_image sdl2_mixer`). Progress: [`plans/03-macos.md`](plans/03-macos.md).
+
+## Browser
+
+On Windows and Linux x64: `j3c setup --web` once, then `j3c run --target web` in a project. See `j3c doc web`.
 
 ## Android
 

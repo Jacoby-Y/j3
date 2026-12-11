@@ -1,261 +1,418 @@
-// Part of j3.ui.cssparse; `compileSel`: a selector into steps and a pending rule. The module doc, `use`s and parser statics are in ../cssparse.j3.
+// Part of j3.ui.cssparse; `compileSel`: a selector into steps and a pending rule (`complex` the compounds and combinators, `simple` one piece of a compound). The module doc, `use`s and parser statics are in ../cssparse.j3.
 module j3.ui.cssparse;
+
+/// Most compounds in one selector.
+const MAX_STEPS: int = 24;
+
+/// The end of the list item of `TOK[a..b)` that starts at `a`: its top-level comma, or `b`.
+fn argEnd(a: int, b: int): int {
+    let depth = 0;
+    for k in a..b {
+        let kd = tk(k).kind;
+        if kd == T_FUNC || kd == T_LPAREN {
+            depth += 1;
+        } else if kd == T_RPAREN {
+            depth -= 1;
+        } else if kd == T_COMMA && depth == 0 {
+            return k;
+        }
+    }
+    return b;
+}
+
+/// The `)` of the function at `TOK[k]`, -1 when it is missing.
+fn closeParen(k: int, b: int): int {
+    let depth = 0;
+    for q in k..b {
+        let kd = tk(q).kind;
+        if kd == T_FUNC || kd == T_LPAREN {
+            depth += 1;
+        } else if kd == T_RPAREN {
+            depth -= 1;
+            if depth == 0 { return q; }
+        }
+    }
+    return -1;
+}
+
+/// `css.nots` holds the arguments of one step in a row: move those of `cur` to the end when a nested selector was compiled in between.
+fn tailNots(css: &Css, cur: &Step) {
+    if cur.nnot > 0 && cur.not0 + cur.nnot == css.nots.len { return; }
+    let o = cur.not0;
+    cur.not0 = css.nots.len;
+    for k in 0..cur.nnot { css.nots.push(css.nots.items[o + k]); }
+}
+
+/// The same for `css.ispec` (`:is()` arguments).
+fn tailIs(css: &Css, cur: &Step) {
+    if cur.nis > 0 && cur.is0 + cur.nis == css.ispec.len { return; }
+    let o = cur.is0;
+    cur.is0 = css.ispec.len;
+    for k in 0..cur.nis { css.ispec.push(css.ispec.items[o + k]); }
+}
+
+/// Add the compiled selector `buf[0..n]` to `:is()` list `set` of `cur`.
+fn addIs(css: &Css, cur: &Step, buf: []Step, n: int, set: int) {
+    tailIs(css, cur);
+    css.ispec.push(IsArg { s0: css.isteps.len, n: n, set: set });
+    cur.nis += 1;
+    for k in 0..n {
+        css.isteps.push(buf[k]);
+        // a nested selector may depend on siblings anywhere in it
+        if k < n - 1 && (buf[k].comb == COMB_NEXT || buf[k].comb == COMB_SIB) { css.sibMode = 2; }
+        if buf[k].nhas > 0 {
+            css.hasInner = 1;
+            noteHas(css, buf[k]);
+        }
+    }
+}
+
+/// `:is(a, b)`, `:where(a, b)` and `:not(a, b)` with their arguments in `TOK[a..b)`, each a whole selector. Returns the specificity of the most
+/// specific one, -1 when there is none or (`:not`) one is bad; `:is` and `:where` drop a bad argument with a warning, like a browser.
+fn listArgs(p: &P, a: int, b: int, not: bool, cur: &Step): int {
+    let css = p.css;
+    let top = 0;
+    let good = 0;
+    let set = css.ispec.len + 1;
+    let lo = a;
+    while lo <= b {
+        let e = argEnd(lo, b);
+        let buf: [24]Step;
+        let sp = 0;
+        let pe = 0;
+        let n = complex(p, lo, e, buf[0..MAX_STEPS], &sp, &pe);
+        if n > 0 && pe != 0 {
+            warnAt(p, tk(lo).line, tk(lo).col, "a pseudo-element cannot be an argument");
+            n = 0;
+        }
+        if n == 0 && not { return -1; }
+        if n > 0 {
+            good += 1;
+            if sp > top { top = sp; }
+            if not {
+                let ns = buf[0];
+                if n > 1 {
+                    // `:not(.a .b)` is `:not(:is(.a .b))`
+                    ns = newStep();
+                    addIs(css, &ns, buf[0..n], n, set);
+                } else if ns.nhas > 0 {
+                    css.hasInner = 1;
+                    noteHas(css, ns);
+                }
+                tailNots(css, cur);
+                css.nots.push(ns);
+                cur.nnot += 1;
+            } else {
+                addIs(css, cur, buf[0..n], n, set);
+            }
+        }
+        lo = e + 1;
+    }
+    return if good > 0 { top } else { -1 };
+}
+
+/// `[name]`, `[name="value"]` and the operators `~= |= ^= $= *=` (with ` i`: ASCII case does not matter) at `TOK[k]` into `cur`. Tokens used, 0 when it
+/// is not one. `[disabled]`, `[checked]` and `[open]` are the pseudo-classes; `[type=x]` is the node's type.
+fn attrTest(p: &P, k: int, b: int, cur: &Step): int {
+    if k + 2 >= b || tk(k + 1).kind != T_IDENT { return 0; }
+    let name = txt(p, tk(k + 1));
+    let q = k + 2;
+    if tk(q).kind == T_RBRACK {
+        let bit = if same(name, "disabled") { FL_DISABLED } else if same(name, "checked") { FL_CHECKED } else if same(name, "open") { FL_OPEN } else { 0 };
+        if bit != 0 {
+            if !hasBit(cur.pseudo, bit) { cur.pseudo += bit; }
+        } else {
+            pushAttr(p, cur, AttrTest { name: p.css.intern(name), op: AT_HAS, val: "", ci: false });
+        }
+        return 3;
+    }
+    let op = AT_EQ;
+    if tk(q).kind == T_DELIM && tk(q).ch != 61 {
+        let c = tk(q).ch;
+        op = if c == 126 { AT_WORD } else if c == 124 { AT_DASH } else if c == 94 { AT_START } else if c == 36 { AT_END } else if c == 42 { AT_IN } else { -1 };
+        q += 1;
+        if op < 0 { return 0; }
+    }
+    if q + 2 >= b || tk(q).kind != T_DELIM || tk(q).ch != 61 { return 0; }
+    let v = tk(q + 1);
+    if v.kind != T_STR && v.kind != T_IDENT && v.kind != T_NUM { return 0; }
+    let val = p.lx.src[v.s..(if v.kind == T_NUM { v.ue } else { v.e })];
+    q += 2;
+    let ci = false;
+    if q < b && tk(q).kind == T_IDENT && (isWord(p, tk(q), "i") || isWord(p, tk(q), "s")) {
+        ci = isWord(p, tk(q), "i");
+        q += 1;
+    }
+    if q >= b || tk(q).kind != T_RBRACK { return 0; }
+    if same(name, "type") && op == AT_EQ && cur.attr < 0 {
+        cur.attr = p.css.intern(val);
+    } else {
+        pushAttr(p, cur, AttrTest { name: p.css.intern(name), op: op, val: p.css.own(val), ci: ci });
+    }
+    return q + 1 - k;
+}
+
+fn pushAttr(p: &P, cur: &Step, t: AttrTest) {
+    let css = p.css;
+    let nm = css.name(t.name);
+    if !same(nm, "type") && !same(nm, "id") && !same(nm, "class") { css.moreAttrs = true; }
+    if cur.nat == 0 || cur.at0 + cur.nat != css.sats.len {
+        let o = cur.at0;
+        cur.at0 = css.sats.len;
+        for k in 0..cur.nat { css.sats.push(css.sats.items[o + k]); }
+    }
+    css.sats.push(t);
+    cur.nat += 1;
+}
+
+/// One piece of a compound (`.class`, `#id`, `[attr]`, `:pseudo-class`, `:not()`, `:is()`, `:has()`, `:nth-*()`) at `TOK[i]` into `cur`, its specificity added
+/// to `sp`. Tokens used; 0 when it is none of them, -1 when it is bad and a warning says so.
+fn simple(p: &P, i: int, b: int, cur: &Step, sp: &int): int {
+    let css = p.css;
+    let t = tk(i);
+    if t.kind == T_DELIM && t.ch == 46 && i + 1 < b && tk(i + 1).kind == T_IDENT && !tk(i + 1).sp {
+        if cur.ncls >= 4 {
+            warnAt(p, t.line, t.col, "more than 4 classes in one compound selector");
+            return -1;
+        }
+        cur.cls[cur.ncls] = css.intern(txt(p, tk(i + 1)));
+        cur.ncls += 1;
+        *sp += 100;
+        return 2;
+    }
+    if t.kind == T_HASH {
+        if cur.id >= 0 {
+            warnAt(p, t.line, t.col, "two #ids in one compound selector");
+            return -1;
+        }
+        cur.id = css.intern(txt(p, t));
+        *sp += 10000;
+        return 1;
+    }
+    if t.kind == T_LBRACK {
+        let ua = attrTest(p, i, b, cur);
+        if ua == 0 {
+            warnAt(p, t.line, t.col, "unsupported attribute selector ([name], or [name=value] with = ~= |= ^= $= *=)");
+            return -1;
+        }
+        *sp += 100;
+        return ua;
+    }
+    if t.kind != T_COLON || i + 1 >= b {
+        return 0;
+    }
+    let w = txt(p, tk(i + 1));
+    if tk(i + 1).kind == T_FUNC {
+        let close = closeParen(i + 1, b);
+        if close < 0 {
+            warnAt(p, t.line, t.col, "missing ) in selector");
+            return -1;
+        }
+        let used = close + 1 - i;
+        if same(w, "not") || same(w, "is") || same(w, "where") {
+            let s = listArgs(p, i + 2, close, same(w, "not"), cur);
+            if s < 0 {
+                if tk(i + 2).kind == T_RPAREN { warnName(p, t.line, t.col, "empty :", w, "()"); }
+                return -1;
+            }
+            if !same(w, "where") { *sp += s; }
+            return used;
+        }
+        if same(w, "has") {
+            if cur.nhas > 0 {
+                warnAt(p, t.line, t.col, "two :has() in one compound selector");
+                return -1;
+            }
+            // the arguments go in a row after any a nested selector makes
+            let args: [8]Step;
+            let na = 0;
+            let top = 0;
+            let lo = i + 2;
+            while lo <= close {
+                let e = argEnd(lo, close);
+                if na >= 8 {
+                    warnAt(p, t.line, t.col, "more than 8 arguments in :has()");
+                    return -1;
+                }
+                args[na] = newStep();
+                let s = hasArg(p, lo, e, &args[na]);
+                if s < 0 { return -1; }
+                if s > top { top = s; }
+                na += 1;
+                lo = e + 1;
+            }
+            cur.has0 = css.hass.len;
+            for k in 0..na { css.hass.push(args[k]); }
+            cur.nhas = na;
+            *sp += top;
+            return used;
+        }
+        if nthKind(w) >= 0 {
+            let fa = 0;
+            let fb = 0;
+            let lo = tk(i + 1).e + 1;
+            let hi = tk(close).s;
+            if hi < lo || cur.nth || !nthParse(p.lx.src[lo..hi], &fa, &fb) {
+                warnAt(p, t.line, t.col, "unsupported :nth-*() argument (odd, even, N, An+B)");
+                return -1;
+            }
+            cur.nth = true;
+            cur.nthA = fa;
+            cur.nthB = fb;
+            cur.nthK = nthKind(w);
+            // it counts the siblings before it: one inserted or removed restyles every later one
+            css.sibMode = 2;
+            if cur.nthK != NK_CHILD { css.structMode = 1; }
+            *sp += 100;
+            return used;
+        }
+        warnName(p, t.line, t.col, "unsupported pseudo-class ':", w, "()'");
+        return -1;
+    }
+    if tk(i + 1).kind != T_IDENT {
+        return 0;
+    }
+    *sp += 100;
+    if ssBit(w) != 0 {
+        if !hasBit(cur.ss, ssBit(w)) { cur.ss += ssBit(w); }
+        css.structMode = 1;
+        return 2;
+    }
+    if same(w, "enabled") {
+        // `:not(:disabled)`
+        let en = newStep();
+        en.pseudo = FL_DISABLED;
+        tailNots(css, cur);
+        css.nots.push(en);
+        cur.nnot += 1;
+        return 2;
+    }
+    let bit = pseudoBit(w);
+    if bit == 0 {
+        warnName(p, t.line, t.col, "unsupported pseudo-class ':", w, "'");
+        return -1;
+    }
+    if !hasBit(cur.pseudo, bit) { cur.pseudo += bit; }
+    return 2;
+}
+
+/// The selector `TOK[a..b)` as compounds in `buf` (the last one is the subject), its specificity in `sp`, its pseudo-element in `pe` (1 `::before`, 2 `::after`).
+/// Returns how many, 0 with a warning when it is not supported.
+fn complex(p: &P, a: int, b: int, buf: []Step, sp: &int, pe: &int): int {
+    if a >= b {
+        warnAt(p, tk(a).line, tk(a).col, "empty selector");
+        return 0;
+    }
+    let cur = newStep();
+    let started = false;
+    let n = 0;
+    let i = a;
+    let bl = tk(a).line;
+    let bc = tk(a).col;
+    while i < b {
+        let t = tk(i);
+        if *pe != 0 {
+            warnAt(p, bl, bc, "a pseudo-element must end the selector");
+            return 0;
+        }
+        if n + 1 >= buf.len {
+            warnAt(p, bl, bc, "more than 23 parts in one selector");
+            return 0;
+        }
+        if t.sp && started {
+            buf[n] = cur;
+            n += 1;
+            cur = newStep();
+            started = false;
+        }
+        if t.kind == T_IDENT && !started {
+            cur.tag = p.css.intern(txt(p, t));
+            *sp += 1;
+            started = true;
+            i += 1;
+            continue;
+        }
+        if t.kind == T_DELIM && t.ch == 42 && !started {
+            started = true;
+            i += 1;
+            continue;
+        }
+        if t.kind == T_DELIM && (t.ch == 62 || t.ch == 43 || t.ch == 126) && (started || n > 0) {
+            let cb = if t.ch == 43 { COMB_NEXT } else if t.ch == 126 { COMB_SIB } else { COMB_CHILD };
+            if started {
+                cur.comb = cb;
+                buf[n] = cur;
+                n += 1;
+                cur = newStep();
+                started = false;
+            } else if buf[n - 1].comb != COMB_DESC {
+                warnAt(p, bl, bc, "two combinators in a row");
+                return 0;
+            } else {
+                // `a > b`: the space before `>` already closed `a`
+                buf[n - 1].comb = cb;
+            }
+            i += 1;
+            continue;
+        }
+        // `::before`, or the old one-colon spelling
+        let two = t.kind == T_COLON && i + 2 < b && tk(i + 1).kind == T_COLON && tk(i + 2).kind == T_IDENT && !tk(i + 1).sp && !tk(i + 2).sp;
+        let one = t.kind == T_COLON && i + 1 < b && tk(i + 1).kind == T_IDENT && peKind(txt(p, tk(i + 1))) != 0;
+        if two || one {
+            let at = if two { i + 2 } else { i + 1 };
+            *pe = peKind(txt(p, tk(at)));
+            if *pe == 0 {
+                warnName(p, t.line, t.col, "unsupported pseudo-element '::", txt(p, tk(at)), "'");
+                return 0;
+            }
+            *sp += 1;
+            started = true;
+            i = at + 1;
+            continue;
+        }
+        let u = simple(p, i, b, &cur, sp);
+        if u <= 0 {
+            if u == 0 { warnAt(p, bl, bc, "selector is not supported"); }
+            return 0;
+        }
+        started = true;
+        i += u;
+    }
+    if !started {
+        warnAt(p, bl, bc, "empty selector");
+        return 0;
+    }
+    buf[n] = cur;
+    return n + 1;
+}
 
 /// Compile `TOK[a..b)` into steps and one pending rule; false (with a warning) when unsupported.
 fn compileSel(p: &P, a: int, b: int): bool {
     if a >= b {
         return false;
     }
-    let step0 = p.css.steps.len;
-    let cur = newStep();
-    let started = false;
-    let nb = 0;
-    let nc = 0;
-    let na = 0;
+    let buf: [24]Step;
+    let spec = 0;
     let pe = 0;
-    let i = a;
-    let bad = "";
-    let bl = tk(a).line;
-    let bc = tk(a).col;
-    while i < b && bad.len == 0 {
-        let t = tk(i);
-        if pe != 0 {
-            bad = "a pseudo-element must end the selector";
-            break;
-        }
-        if t.sp && started {
-            p.css.steps.push(cur);
-            cur = newStep();
-            started = false;
-        }
-        if t.kind == T_IDENT && !started {
-            cur.tag = p.css.intern(txt(p, t));
-            nc += 1;
-            started = true;
-        } else if t.kind == T_DELIM && t.ch == 42 && !started {
-            started = true;
-        } else if t.kind == T_DELIM && t.ch == 46 && i + 1 < b && tk(i + 1).kind == T_IDENT && !tk(i + 1).sp {
-            if cur.ncls >= 4 {
-                bad = "more than 4 classes in one compound selector";
-            } else {
-                cur.cls[cur.ncls] = p.css.intern(txt(p, tk(i + 1)));
-                cur.ncls += 1;
-                nb += 1;
-                started = true;
-                i += 1;
-            }
-        } else if t.kind == T_HASH && !(t.sp && started) {
-            if cur.id >= 0 {
-                bad = "two #ids in one compound selector";
-            } else {
-                cur.id = p.css.intern(txt(p, t));
-                na += 1;
-                started = true;
-            }
-        } else if t.kind == T_COLON && i + 2 < b && tk(i + 1).kind == T_COLON && tk(i + 2).kind == T_IDENT && !tk(i + 1).sp && !tk(i + 2).sp {
-            pe = peKind(txt(p, tk(i + 2)));
-            if pe == 0 {
-                warnName(p, t.line, t.col, "unsupported pseudo-element '::", txt(p, tk(i + 2)), "'");
-                bad = "-";
-            }
-            nc += 1;
-            started = true;
-            i += 2;
-        } else if t.kind == T_COLON && i + 1 < b && tk(i + 1).kind == T_FUNC {
-            // `:not(a, .b)` and `:nth-child(2n+1)`: the arguments sit between the parens
-            let fname = txt(p, tk(i + 1));
-            let close = i + 2;
-            let depth = 1;
-            while close < b && depth > 0 {
-                if tk(close).kind == T_FUNC || tk(close).kind == T_LPAREN {
-                    depth += 1;
-                } else if tk(close).kind == T_RPAREN {
-                    depth -= 1;
-                }
-                close += 1;
-            }
-            close -= 1;
-            if depth > 0 {
-                close = b;
-            }
-            if close >= b {
-                bad = "missing ) in selector";
-            } else if same(fname, "not") {
-                if cur.nnot == 0 {
-                    cur.not0 = p.css.nots.len;
-                }
-                let argLo = i + 2;
-                let q = i + 2;
-                // the specificity of `:not()` is that of its most specific argument
-                let top = 0;
-                while q <= close && bad.len == 0 {
-                    if q == close || (tk(q).kind == T_COMMA && openParens(i + 2, q) == 0) {
-                        let ns = newStep();
-                        let sp = notArg(p, argLo, q, &ns);
-                        if sp < 0 {
-                            bad = "-";
-                        } else {
-                            p.css.nots.push(ns);
-                            cur.nnot += 1;
-                            if sp > top { top = sp; }
-                        }
-                        argLo = q + 1;
-                    }
-                    q += 1;
-                }
-                na += top / 10000;
-                nb += (top / 100) % 100;
-                nc += top % 100;
-                started = true;
-                i = close;
-            } else if same(fname, "has") {
-                if cur.nhas > 0 {
-                    bad = "two :has() in one compound selector";
-                    break;
-                }
-                cur.has0 = p.css.hass.len;
-                let hLo = i + 2;
-                let hq = i + 2;
-                // the specificity of `:has()` is that of its most specific argument
-                let htop = 0;
-                while hq <= close && bad.len == 0 {
-                    if hq == close || (tk(hq).kind == T_COMMA && openParens(i + 2, hq) == 0) {
-                        let hs = newStep();
-                        let hsp = hasArg(p, hLo, hq, &hs);
-                        if hsp < 0 {
-                            bad = "-";
-                        } else {
-                            p.css.hass.push(hs);
-                            cur.nhas += 1;
-                            if hsp > htop { htop = hsp; }
-                        }
-                        hLo = hq + 1;
-                    }
-                    hq += 1;
-                }
-                na += htop / 10000;
-                nb += (htop / 100) % 100;
-                nc += htop % 100;
-                started = true;
-                i = close;
-            } else if nthKind(fname) >= 0 {
-                let fa = 0;
-                let fb = 0;
-                let textLo = tk(i + 1).e + 1;
-                let textHi = tk(close).s;
-                if textHi < textLo || cur.nth || !nthParse(p.lx.src[textLo..textHi], &fa, &fb) {
-                    bad = "unsupported :nth-*() argument (odd, even, N, An+B)";
-                } else {
-                    cur.nth = true;
-                    cur.nthA = fa;
-                    cur.nthB = fb;
-                    cur.nthK = nthKind(fname);
-                    if cur.nthK != NK_CHILD {
-                        p.css.structMode = 1;
-                    }
-                    nb += 1;
-                    started = true;
-                    i = close;
-                }
-            } else {
-                warnName(p, t.line, t.col, "unsupported pseudo-class ':", fname, "()'");
-                bad = "-";
-            }
-        } else if t.kind == T_COLON && i + 1 < b && tk(i + 1).kind == T_IDENT {
-            let pk = peKind(txt(p, tk(i + 1)));
-            if pk != 0 {
-                // the old one-colon spelling
-                pe = pk;
-                nc += 1;
-                started = true;
-                i += 1;
-            } else if ssBit(txt(p, tk(i + 1))) != 0 {
-                if !hasBit(cur.ss, ssBit(txt(p, tk(i + 1)))) { cur.ss += ssBit(txt(p, tk(i + 1))); }
-                p.css.structMode = 1;
-                nb += 1;
-                started = true;
-                i += 1;
-            } else if same(txt(p, tk(i + 1)), "enabled") {
-                // `:not(:disabled)`
-                if cur.nnot == 0 {
-                    cur.not0 = p.css.nots.len;
-                }
-                let en = newStep();
-                en.pseudo = FL_DISABLED;
-                p.css.nots.push(en);
-                cur.nnot += 1;
-                nb += 1;
-                started = true;
-                i += 1;
-            } else {
-                let bit = pseudoBit(txt(p, tk(i + 1)));
-                if bit == 0 {
-                    warnName(p, t.line, t.col, "unsupported pseudo-class ':", txt(p, tk(i + 1)), "'");
-                    bad = "-";
-                } else {
-                    if !hasBit(cur.pseudo, bit) {
-                        cur.pseudo += bit;
-                    }
-                    nb += 1;
-                    started = true;
-                    i += 1;
-                }
-            }
-        } else if t.kind == T_LBRACK && i + 4 < b && tk(i + 1).kind == T_IDENT && same(txt(p, tk(i + 1)), "type") && tk(i + 2).kind == T_DELIM && tk(i + 2).ch == 61 && (tk(i + 3).kind == T_STR || tk(i + 3).kind == T_IDENT) && tk(i + 4).kind == T_RBRACK {
-            cur.attr = p.css.intern(txt(p, tk(i + 3)));
-            nb += 1;
-            started = true;
-            i += 4;
-        } else if t.kind == T_DELIM && (t.ch == 62 || t.ch == 43 || t.ch == 126) && (started || p.css.steps.len > step0) {
-            let cb = COMB_CHILD;
-            if t.ch == 43 {
-                cb = COMB_NEXT;
-            } else if t.ch == 126 {
-                cb = COMB_SIB;
-            }
-            if started {
-                cur.comb = cb;
-                p.css.steps.push(cur);
-                cur = newStep();
-                started = false;
-            } else if p.css.steps.items[p.css.steps.len - 1].comb != COMB_DESC {
-                bad = "two combinators in a row";
-            } else {
-                // `a > b`: the space before `>` already closed `a`
-                p.css.steps.items[p.css.steps.len - 1].comb = cb;
-            }
-        } else {
-            bad = "selector is not supported";
-        }
-        i += 1;
-    }
-    if bad.len > 0 {
-        if int(bad[0]) != 45 {
-            warnAt(p, bl, bc, bad);
-        }
-        p.css.steps.len = step0;
+    let line = tk(a).line;
+    let col = tk(a).col;
+    let n = complex(p, a, b, buf[0..MAX_STEPS], &spec, &pe);
+    if n == 0 {
         return false;
     }
-    if !started {
-        p.css.steps.len = step0;
-        warnAt(p, bl, bc, "empty selector");
-        return false;
-    }
-    let cls0 = -1;
-    if cur.ncls > 0 {
-        cls0 = cur.cls[0];
-    }
-    p.css.steps.push(cur);
     if p.npend - p.pbase >= 64 {
-        p.css.steps.len = step0;
-        warnAt(p, bl, bc, "more than 64 selectors in one rule");
+        warnAt(p, line, col, "more than 64 selectors in one rule");
         return false;
     }
-    if p.scope != 0 {
-        nb += 1;
+    let step0 = p.css.steps.len;
+    for k in 0..n {
+        p.css.steps.push(buf[k]);
     }
-    let nsteps = p.css.steps.len - step0;
-    PEND[p.npend] = Rule { step0: step0, nsteps: nsteps, decl0: 0, ndecl: 0, spec: na * 10000 + nb * 100 + nc, scope: p.scope, order: 0, tag: cur.tag, cls0: cls0, mq: p.mq, pe: pe, sib: false, file: p.file, line: bl, col: bc };
+    let cur = &buf[n - 1];
+    if p.scope != 0 {
+        spec += 100;
+    }
+    PEND[p.npend] = Rule { step0: step0, nsteps: n, decl0: 0, ndecl: 0, spec: spec, scope: p.scope, order: 0, tag: cur.tag, cls0: if cur.ncls > 0 { cur.cls[0] } else { -1 }, mq: p.mq, pe: pe, sib: false, file: p.file, line: line, col: col };
     p.npend += 1;
     return true;
 }

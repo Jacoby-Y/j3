@@ -131,10 +131,50 @@ fn unpremul(c: vec4): vec3 {
     return if c.a > 0.00001 { c.rgb / c.a } else { vec3(0.0) };
 }
 
-/// A gradient ramp row sampled at `t`.
+/// A gradient ramp row (`row` of 64, 1024 texels) sampled at `t`.
 #[shader]
 fn ramp(t: f32, row: f32): vec4 {
-    return @texture(uRamp, vec2(@clamp(t, 0.0, 1.0) * 0.99609375 + 0.001953125, row));
+    return @texture(uRamp, vec2(@clamp(t, 0.0, 1.0) * 0.9990234375 + 0.00048828125, (row + 0.5) / 64.0));
+}
+
+/// Color of a gradient at `p`. `g` packs the ramp row, 64 times the kind (0 linear, 1 radial, 2 conic) and 256 when it repeats;
+/// `a`, `b` and `o` are the numbers of `j3.ui.gradient.Placed`.
+#[shader]
+fn gradColor(p: vec2, g: i32, a: vec2, b: vec2, o: f32): vec4 {
+    let kind = (g / 64) % 4;
+    let t = 0.0;
+    if kind == 0 {
+        t = @dot(p, a) + o;
+    } else if kind == 1 {
+        t = @length((p - a) * b) + o;
+    } else {
+        let l = p - a;
+        t = @fract(@atan(l.x, -l.y) * 0.15915494 - b.x) * b.y + o;
+    }
+    if (g / 256) % 2 == 1 {
+        t = @fract(t);
+    }
+    return ramp(t, f32(g % 64));
+}
+
+/// The gradient of a kind 6 draw (`p2Grad`): `g` is (packed, column and row of its numbers, 1 for the border), tiled when it has a step.
+#[shader]
+fn gradFill(pos: vec2, g: vec4): vec4 {
+    let x = i32(g.y);
+    let y = i32(g.z);
+    let p = pos - @texelFetch(uShape, ivec2(x, y), 0).xy;
+    let step = @texelFetch(uShape, ivec2(x + 1, y), 0).xy;
+    let os = @texelFetch(uShape, ivec2(x + 5, y), 0).xy;
+    let k = 1.0;
+    if step.x > 0.0 {
+        let size = @texelFetch(uShape, ivec2(x + 2, y), 0).xy;
+        p -= step * @floor(p / step);
+        if p.x > size.x || p.y > size.y {
+            k = 0.0;
+        }
+    }
+    let c = gradColor(p * os.y, i32(g.x), @texelFetch(uShape, ivec2(x + 3, y), 0).xy, @texelFetch(uShape, ivec2(x + 4, y), 0).xy, os.x);
+    return vec4(c.rgb, c.a * k);
 }
 
 /// Color of a rounded box (kinds 2, 6, 9, 10): fill, border, gradient, dashes. `a` gets the box coverage.
@@ -151,16 +191,7 @@ fn boxColor(v: P2V, kind: i32, l: vec2, h: vec2, a: &f32): vec4 {
     }
     let borc = v.c2;
     if kind == 6 {
-        let t = 0.0;
-        if v.g.z < 0.5 {
-            let dir = vec2(@sin(v.g.x), -@cos(v.g.x));
-            t = @dot(l, dir) / @max(@abs(v.rect.z * dir.x) + @abs(v.rect.w * dir.y), 0.0001) + 0.5;
-        } else if v.g.z < 1.5 {
-            t = @length(l / (h * 1.41421356));
-        } else {
-            t = @fract(@atan(l.x, -l.y) * 0.15915494 - v.g.x * 0.15915494);
-        }
-        let g = ramp(t, (v.g.y + 0.5) / 64.0);
+        let g = gradFill(v.pos, v.g);
         if v.g.w < 0.5 {
             fillc = vec4(g.rgb, g.a * v.c1.a);
         } else {
@@ -210,7 +241,7 @@ fn shade(v: P2V): vec4 {
         if v.k.x > 0.0 {
             let ba = v.p.zw - v.p.xy;
             let gs = @clamp(@dot(v.pos - v.p.xy, ba) / @max(@dot(ba, ba), 0.000001), 0.0, 1.0);
-            let g = @texture(uRamp, vec2(gs * 0.99609375 + 0.001953125, (v.k.x - 0.5) / 64.0));
+            let g = ramp(gs, v.k.x - 1.0);
             return vec4(g.rgb, g.a * v.c1.a * tx.a);
         }
         return tx * v.c1;
@@ -278,6 +309,16 @@ fn shapeCov(p: vec2, x0: i32, base: i32, n: i32, rule: f32): f32 {
     return @clamp(0.5 - d / w, 0.0, 1.0);
 }
 
+/// Coverage of the rounded rect in row `y` of the shape texture (`paint.roundRow`: a matrix in two texels, its offset, the half
+/// size, the four radii).
+#[shader]
+fn roundCov(p: vec2, y: i32): f32 {
+    let l = @texelFetch(uShape, ivec2(0, y), 0).xy * p.x + @texelFetch(uShape, ivec2(1, y), 0).xy * p.y + @texelFetch(uShape, ivec2(2, y), 0).xy;
+    let h = @texelFetch(uShape, ivec2(3, y), 0).xy;
+    let r = vec4(@texelFetch(uShape, ivec2(4, y), 0).xy, @texelFetch(uShape, ivec2(5, y), 0).xy);
+    return cov(rbox(l, h, @min(quadR(l, r), @min(h.x, h.y))));
+}
+
 /// The color with the shared clip and mask coverage multiplied into its alpha: up to two path shapes, four clip
 /// paths, one gradient mask. Multiplies one coverage at a time, in this order, so results match bit for bit.
 #[shader]
@@ -290,21 +331,13 @@ fn masked(color: vec4, pos: vec2): vec4 {
         c.a *= shapeCov(pos, 0, 1, i32(uShapeInfo.z), uShapeInfo.w);
     }
     for k in 0..4 {
-        if uClipN[k] < 0.5 {
+        if uClipN[k] == 0.0 {
             break;
         }
-        c.a *= shapeCov(pos, 0, 2 + k, i32(uClipN[k]), 0.0);
+        c.a *= if uClipN[k] < 0.0 { roundCov(pos, 2 + k) } else { shapeCov(pos, 0, 2 + k, i32(uClipN[k]), 0.0) };
     }
     if uMask.x > 0.5 {
-        let l = pos - (uMaskBox.xy + uMaskBox.zw * 0.5);
-        let t = 0.0;
-        if uMask.x < 1.5 {
-            let dir = vec2(@sin(uMask.z), -@cos(uMask.z));
-            t = @dot(l, dir) / @max(@abs(uMaskBox.z * dir.x) + @abs(uMaskBox.w * dir.y), 0.0001) + 0.5;
-        } else {
-            t = @length(l / (uMaskBox.zw * 0.70710678));
-        }
-        c.a *= ramp(t, (uMask.y + 0.5) / 64.0).a;
+        c.a *= gradColor(pos, i32(uMask.x) - 1, uMaskBox.xy, uMaskBox.zw, uMask.y).a;
     }
     return c;
 }
