@@ -25,12 +25,19 @@ command-line flags. Each release lists its breaking changes under **Breaking**.
   network or processes. `j3c doc web`.
 - `j3c run --hot --target web`: a dev server whose page follows your edits. Code and shipped files rebuild and
   reload it (keeping `app.hot` state), styles change in place, and build errors show over the running program.
+- `.j3ui` reads more browser CSS and HTML: custom properties hold any value, attribute selectors see `data-*`,
+  `aria-*` and form attributes, logical properties, fuller gradients, `caret-color`, overflow clipped to the
+  padding box and rounded corners; tables (`colspan`, `rowspan`, `border-collapse`), more text elements,
+  `on:keydown` / `keyup` / `focus` / `blur` (also with `|window`), and forms (Enter submits, `required`,
+  `readonly`, `autofocus`, button `type`). `plans/09-browser-css.md` lists what is left.
 - A struct field default may be a variant of a payload-free enum (`basis: Counter = Counter.None`),
   in struct literals and const tables alike.
 
 ### Fixed
 - Windows: `j3c run --hot` (and runs of projects with `.j3s` scripts) ended at once with code 3221225781,
   because the program could not find the SDL2 that `j3c setup` installs.
+- Windows: finding `j3.toml` from a file path (`C:\x\main.j3`) treats `\` as a separator and stops at the drive,
+  instead of looking in the working directory.
 - `.j3ui`: a UI with more than about 2000 distinct computed styles (easy with `class="a b{x}"`
   holes on many elements) no longer grows memory every frame. The style cache grows instead of
   being cleared when full.
