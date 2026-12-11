@@ -130,7 +130,7 @@ at that frame, with no window changes needed, and `inspect.text(&root.dom, id)` 
     root.dom.simKeys("text", "S+Left C+a Backspace")
                                    fake keyboard for the next frame: typed text and key names (Left Right
                                    Up Down Home End Backspace Delete Enter Escape Tab Space a c v x, `S+`
-                                   Shift, `C+` Ctrl). `examples/big_ui_test/src/sim.j3` scripts both from `UI_SIM`.
+                                   Shift, `C+` Ctrl; `on:keydown` handlers also see `A+` Alt, `M+` Meta and any key: `k`, `F5`). `examples/big_ui_test/src/sim.j3` scripts both from `UI_SIM`.
                                    These reach the Dom only; code reading `j3.game` (a canvas game, `j3.term.view`) needs:
     game.simKey(Key.Enter, true)   fake SDL input on the next `poll`, seen by `keyPressed`/`keyDown`/`keyReleased`
     game.simText("ls")             (`simKey(k, false)` releases), `textTyped`, `textComposing` + `textComposingCaret`

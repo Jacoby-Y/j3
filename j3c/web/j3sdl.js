@@ -17,6 +17,15 @@ const SCAN = {
 for (let i = 0; i < 26; i++) SCAN["Key" + String.fromCharCode(65 + i)] = 4 + i;
 for (let i = 1; i < 10; i++) { SCAN["Digit" + i] = 29 + i; SCAN["Numpad" + i] = 88 + i; }
 for (let i = 1; i <= 12; i++) SCAN["F" + i] = 57 + i;
+// An event without a `code` (on-screen keyboards, automation): its key on a US layout, where `Enter` and such name both.
+const US = "abcdefghijklmnopqrstuvwxyz1234567890", PUNCT = "-=[]\\", PUNCT2 = ";'`,./", SHIFTED = "!@#$%^&*()_+{}|:\"~<>?";
+function scanOf(e) {
+    if (e.code || !e.key) return SCAN[e.code];
+    if (e.key.length > 1) return SCAN[e.key];
+    if (e.key === " ") return 44;
+    const up = SHIFTED.indexOf(e.key), k = up < 0 ? e.key.toLowerCase() : (US.slice(26) + PUNCT + PUNCT2)[up];
+    for (const [row, at] of [[US, 4], [PUNCT, 45], [PUNCT2, 51]]) if (row.includes(k)) return at + row.indexOf(k);
+}
 
 const CURSORS = ["default", "text", "wait", "crosshair", "progress", "nwse-resize", "nesw-resize", "ew-resize", "ns-resize", "move", "not-allowed", "pointer"];
 // SDL_GameControllerButton to the Gamepad API's "standard" buttons (guide is 16), and axes 4, 5 are the triggers
@@ -185,9 +194,9 @@ export function makeSdl(o) {
     const keyState = () => keys ||= (() => { const p = malloc(512); M.u8.fill(0, N(p), N(p) + 512); return p; })();
     const mods = e => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 0x40 : 0) | (e.altKey ? 0x100 : 0) | (e.metaKey ? 0x400 : 0) | (e.getModifierState("CapsLock") ? 0x2000 : 0);
     const heldKeys = new Set();
-    function key(sc, down, mod, repeat) {
+    function key(sc, down, mod, repeat, ch) {
         if (down) heldKeys.add(sc); else heldKeys.delete(sc);
-        push(down ? 0x300 : 0x301, (d, u) => { u.sc = sc; u.down = down ? 1 : 0; u[12] = down ? 1 : 0; u[13] = repeat ? 1 : 0; d.setInt32(16, sc, true); d.setUint16(24, mod, true); });
+        push(down ? 0x300 : 0x301, (d, u) => { u.sc = sc; u.down = down ? 1 : 0; u[12] = down ? 1 : 0; u[13] = repeat ? 1 : 0; d.setInt32(16, sc, true); d.setUint16(24, mod, true); if (ch?.length === 1) { d.setInt32(20, ch.charCodeAt(0), true); d.setUint32(28, 1, true); } });
     }
     function text(s) {
         // 31 bytes an event, whole characters
@@ -199,7 +208,7 @@ export function makeSdl(o) {
     let clip = "", paste = null;
     listen(window, "keydown", e => {
         gestured();
-        const sc = SCAN[e.code];
+        const sc = scanOf(e);
         if (e.isComposing || e.keyCode === 229) return;
         if (sc === undefined) return;
         const ctrl = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
@@ -212,13 +221,13 @@ export function makeSdl(o) {
             // the pasted text comes in the next event: hold the key until then
             if (document.activeElement !== input) input.focus({ preventScroll: true });
             const m = mods(e);
-            paste = () => { paste = null; key(sc, true, m); };
+            paste = () => { paste = null; key(sc, true, m, false, e.key); };
             setTimeout(() => paste?.(), 100);
             return;
         }
-        key(sc, true, mods(e), e.repeat);
+        key(sc, true, mods(e), e.repeat, e.key);
     });
-    listen(window, "keyup", e => { const sc = SCAN[e.code]; if (sc !== undefined) { if (paste && e.code === "KeyV") paste(); if (heldKeys.has(sc)) key(sc, false, mods(e)); } });
+    listen(window, "keyup", e => { const sc = scanOf(e); if (sc !== undefined) { if (paste && e.code === "KeyV") paste(); if (heldKeys.has(sc)) key(sc, false, mods(e), false, e.key); } });
     listen(document, "paste", e => { const s = e.clipboardData?.getData("text/plain"); if (s) clip = s; e.preventDefault(); paste?.(); });
     listen(input, "compositionupdate", e => {
         const b = enc.encode(e.data).subarray(0, 31);
