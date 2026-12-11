@@ -19,10 +19,18 @@ command-line flags. Each release lists its breaking changes under **Breaking**.
   `j3c doc recipes steam` is the package's `examples/spacewar`.
 
 ### Added
+- Browser builds: `j3c setup --web`, then `j3c run --target web` (also `--headless`, `--screenshot`) and
+  `j3c build --release --target web`, which writes `target/web/` and, with `zip`, `<name>-web.zip`.
+  Windows and fonts, images, sound, input and saves work through WebGL 2 and the browser; no threads,
+  network or processes. `j3c doc web`.
+- `j3c run --hot --target web`: a dev server whose page follows your edits. Code and shipped files rebuild and
+  reload it (keeping `app.hot` state), styles change in place, and build errors show over the running program.
 - A struct field default may be a variant of a payload-free enum (`basis: Counter = Counter.None`),
   in struct literals and const tables alike.
 
 ### Fixed
+- Windows: `j3c run --hot` (and runs of projects with `.j3s` scripts) ended at once with code 3221225781,
+  because the program could not find the SDL2 that `j3c setup` installs.
 - `.j3ui`: a UI with more than about 2000 distinct computed styles (easy with `class="a b{x}"`
   holes on many elements) no longer grows memory every frame. The style cache grows instead of
   being cleared when full.

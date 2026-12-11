@@ -8,6 +8,11 @@ git tag `rust-final`). Its map, the language contract and the "do not build" lis
   replaces the embedded copy). Tests: `stdlib/tests/` (`tools/ci/stdlib-tests.sh`).
 - `editor/`: the scene editor program, in J3 (`editor/README.md`); `j3c` builds it per version into
   `~/.cache/j3/editor-boot`, `J3_EDITOR_SRC=$PWD/j3c/editor/src` builds it from disk.
+- `web/`: the browser runtime in JavaScript, embedded in `j3c` and copied into `target/web/`: `j3web.js` (start, page),
+  `j3sys.js` (libc, files), `j3sdl.js` (window, input), `j3gl.js` (WebGL 2), `j3media.js` (fonts, images, sound).
+  `j3dev.js` is the page's side of `run --hot`: j3c serves it and never ships it.
+  `imports.txt` lists every C function it has; the linker refuses others. A stdlib change that calls a new C, SDL or
+  GL function needs it here too: `node j3c-bootstrap/tests/web/imports.mjs` checks (`--bless` rewrites the list).
 - `tests/`: J3 fixture programs and projects (`tests/programs/`, `tests/fixtures/`). `bench/`: benchmark projects.
 
 ## Stdlib

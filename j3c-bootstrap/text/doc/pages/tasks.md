@@ -20,6 +20,7 @@ Start from the task. `j3c doc recipes <name>` prints a complete, checked program
     run, screenshot, golden-diff     `j3c doc testing` (headless: never open a window)
     CSS support for .j3ui            `j3c doc css`
     ship it: zip, .deb, icon         `j3c doc ship`
+    run it in a browser              `j3c doc web`
     saves, assets, ECS, physics      j3.data.save, j3.data.assets, j3.game.ecs, j3.game.physics
 Find a name without knowing its module: `j3c doc search <word>`, or `j3c doc <name>`.
 A module's names on one screen: `j3c doc <module> --short`.

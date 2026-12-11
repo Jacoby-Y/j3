@@ -1,4 +1,4 @@
-# Plan 06: Deferred tools in j3c-boot (LSP, MCP, editor, android, web, asset import)
+# Plan 06: Deferred tools in j3c-boot (LSP, MCP, editor, android, asset import)
 
 **Status (2026-11-18): TODO.** Not ported during plan 11 milestone C5, by the user's choice: these tools have hardly been used since they were first written.
 
@@ -6,14 +6,14 @@
 - `j3c lsp` (the VS Code / Cursor extension in `editors/vscode/` loses diagnostics, hover, completion, formatting);
 - `j3c -e mcp` (the MCP server agents use for scenes; `-e mcp --tools` and `--help` already work);
 - `j3c editor` (the windowed editor, `--new`, play from the editor);
-- `j3c -e android run`, `j3c -e web serve|run`;
+- `j3c -e android run`;
 - asset import: MCP `import`, `asset_online_search`, `asset_fetch`, glTF import from the editor, Kenney/Poly Haven/ambientCG packs.
 
 Every other tool is ported and byte-gated against stage 0 (`doc`, `help`, `guide`, `new`, `dump-syntax`, `-e scene`, `-e render`, `-e gen`, `-e imgdiff`, `golden`, `doctor`, `-e script-props`, `i18n`, `check` lint, `dist`). Either do this plan before C6, or ship C6 knowing the list above is broken.
 
 ## Today
 
-Each deferred route prints `j3c-boot: CMD: not ported yet` on stderr and exits 1 (`base/diag.notPortedCmd`). Each deferred library fn returns a neutral value (`Err("... not ported yet")`, `""`, `false`, `None`, an empty list) and keeps its final signature, so filling a body is the whole job. Stub bodies end in `// STUB LSPS` / `LSPU` / `MCP` / `EDDEV` / `ASSETS` (`grep -rn "// STUB " j3c-bootstrap/src`). The five dispatch cases that reach them (`lsp-eof`, `e-mcp-ping`, `e-android-help`, `e-web-help`, `editor-help`) have the stub error as their expected output in `tests/expect/tool/` (plan 15); re-bless each (`diff.sh tool --bless`) when its route lands and review the new text.
+Each deferred route prints `j3c-boot: CMD: not ported yet` on stderr and exits 1 (`base/diag.notPortedCmd`). Each deferred library fn returns a neutral value (`Err("... not ported yet")`, `""`, `false`, `None`, an empty list) and keeps its final signature, so filling a body is the whole job. Stub bodies end in `// STUB LSPS` / `LSPU` / `MCP` / `EDDEV` / `ASSETS` (`grep -rn "// STUB " j3c-bootstrap/src`). The four dispatch cases that reach them (`lsp-eof`, `e-mcp-ping`, `e-android-help`, `editor-help`) have the stub error as their expected output in `tests/expect/tool/` (plan 15); re-bless each (`diff.sh tool --bless`) when its route lands and review the new text.
 
 Paths below are under `j3c-bootstrap/src/` (port) and `j3c/src/` (Rust).
 
@@ -97,11 +97,7 @@ Port stub: `cmd/android.j3` `pub fn androidCmd(rest: []string): int`.
 
 Rust to port: `android_run.rs` 252 (build, `adb install -r`, `am start`, `logcat --pid`; tests 240-252 `parse`, `parse_devices`, `pick_device`). Already ported: `dist/apk.j3` (`path`, `build`), `toolchain/android.j3` (`sdkRoot`, `opensslLibDir`, `highestVersionDir`). Never call adb in tests; only `-e android --help`.
 
-### 6. `j3c -e web serve|run`, Rust 447 lines + `shell.html` 81
-
-Port stub: `cmd/web.j3` `pub fn webCmd(rest: []string): int`.
-
-Rust to port: `web/mod.rs` 203, `web/serve.rs` 244 (routes `/__j3/env`, `log`, `file`, `exit`; mime types; `file_under` refusing escapes; tests 180-244: port 0, a client thread over `j3.net.tcp`), `web/shell.html` (embed it from `j3c/src/web/` until C6). Never start Chrome; `serve` only in a unit test on port 0.
+### 6. `j3c -e web serve|run`: done (`cmd/web.j3`, `j3c doc web`)
 
 ### 7. Asset import (glTF, online, packs), Rust 1,527 lines
 
@@ -123,10 +119,10 @@ Get right: output order follows the node walk; shared meshes and `bake` at the c
 From the repo root, foreground, `J3C_NO_INSTALL=1`, everything under `timeout`:
 - `diff.sh tool j3c-bootstrap/tests/tool/<f>.txt` 0 DIFF/0 CRASH for the case files `lsp`, `lsp_ui`, `mcp`, `eddev`, `assets` (they exist with headers only; write the cases). LSP sessions: Content-Length stdin files, one open buffer each, only names defined once. MCP: line-framed sessions on scratch copies of `examples/3d-editor-scene` and `examples/editor_village`, `check` with `mask=` on `"diags"`, `play` with `frames`. ASSETS: MCP `import` of `tests/proj/gltf_*` with `out=assets/imported/**`.
 - The five dispatch cases' expected files (`tests/expect/tool/`) re-blessed with the real output, reviewed.
-- `tests/unit.sh` incl. `lsp_*` (with `lsp_complete` no longer skipped), `mcp_*`, `editor_host_*`, `editor_play_*`, `gltf_*`, `online_*`, `pack_*`, `android_*`, `web_*`.
+- `tests/unit.sh` incl. `lsp_*` (with `lsp_complete` no longer skipped), `mcp_*`, `editor_host_*`, `editor_play_*`, `gltf_*`, `online_*`, `pack_*`, `android_*`.
 - Two RSS loops through the real binary: 1000 `didChange` edits of one buffer through `j3c-boot lsp`, and 1000 `tools/call scene_list` through `j3c-boot -e mcp`; RSS levels off.
 - The plan 11 standing gate and `diff.sh self` stay green.
 
-Never run in tests: `j3c editor` without `--help` (also `editor --new`); `-e android run`; `-e web run`; `-e web serve` outside a unit test on port 0; online search/fetch and MCP `asset_online_search`/`asset_fetch`; `j3c lsp` or `-e mcp` without stdin from a file and a `timeout`; MCP `play` without headless SDL env and `frames`; any MCP write outside a scratch copy; writing `~/.cache/j3/editor/` or `~/.cache/j3/tools` from `j3c-boot`.
+Never run in tests: `j3c editor` without `--help` (also `editor --new`); `-e android run`; online search/fetch and MCP `asset_online_search`/`asset_fetch`; `j3c lsp` or `-e mcp` without stdin from a file and a `timeout`; MCP `play` without headless SDL env and `frames`; any MCP write outside a scratch copy; writing `~/.cache/j3/editor/` or `~/.cache/j3/tools` from `j3c-boot`.
 
 When done: drop the matching `main.j3` "imported so it compiles" lines, and this plan.

@@ -14,7 +14,7 @@ Ask the tools first. They ship with the compiler, so they match the binary you r
 | Start a project | `j3c new <name>` (`--app`, `--lib`, `--template fps`/`ui`), `j3c guide` |
 | See a complete working program | `j3c doc recipes` |
 | Learn the language | `j3c doc lang`, then `speculative/01`–`08`, then `speculative/lang/` (one file per feature) |
-| Packages, shipping, Android, Steam | `j3c doc packages`, `j3c doc ship`, `j3c doc android`, `j3c doc steam` |
+| Packages, shipping, Android, browser, Steam | `j3c doc packages`, `j3c doc ship`, `j3c doc android`, `j3c doc web`, `j3c doc steam` |
 | Write UI | `j3c doc j3ui`, `j3c doc css`, `examples/desk-app`, `examples/big_ui_test` |
 | Write a shader | `j3c doc shaders`, `j3c dump-glsl` |
 | Scripts / mods | `.j3s`: `j3c doc recipes script`; runtime j2 mods: `j3c doc j2` |
@@ -38,7 +38,7 @@ Loop: change (bulk ops: `place`, `apply`, globs), look (`render` from where the 
 | Path | What |
 |---|---|
 | `j3c-bootstrap/` | The compiler. **Map and contract: `j3c-bootstrap/AGENTS.md`**. Gates: `tests/diff.sh`, `tests/unit.sh`; embedded docs/help/templates in `text/` |
-| `j3c/` | What the compiler embeds: `stdlib/`, `editor/`, fixtures. **Map: `j3c/AGENTS.md`**. Rust compiler is at tag `rust-final` |
+| `j3c/` | What the compiler embeds: `stdlib/`, `editor/`, `web/` (the browser runtime), fixtures. **Map: `j3c/AGENTS.md`**. Rust compiler is at tag `rust-final` |
 | `j3c/editor/src/` | The editor, in J3 (`tool.j3` + `tool/` = every scene op) |
 | `speculative/` | Language samples that compile and run |
 | `examples/` | `3d-editor-scene`, `editor_village` (scenes); `desk-app`, `big_ui_test` (UI); `j2_script` (mods); `terminal`, `openrouter-chat`, `scripted`. `j3c run examples/<name>` |

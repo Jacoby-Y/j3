@@ -10,6 +10,9 @@ it and collects results without blocking). Every primitive is in `speculative/13
 Names and signatures: `j3c doc j3.thread`.
 
 
+In a browser there is one thread: spawned functions and pool jobs run at once, on the caller (`j3c doc web`).
+
+
 Pick a tool
 -----------
     run one thing in the background   spawn(&t, name, f, arg), later join(&t)

@@ -5,6 +5,10 @@ file in `expect/`. Those files began as the Rust oracle's output (stage 0, the c
 a change to them is made with `--bless` and reviewed in git, like `j3c golden`. Unit checks live beside the code
 they cover, as `*_test.j3` files the way `j3c/stdlib/tests/` does it.
 
+Browser builds: `web/imports.mjs` checks the JavaScript runtime (`j3c/web/`) against the stdlib and
+`j3c/web/imports.txt`; `tools/ci/web.sh` runs samples in an unseen browser and compares with native output.
+`node web/run.mjs target/web/NAME.wasm` runs a console program under Node.
+
 ## `diff.sh` (plan 11 A4)
 
 `tests/diff.sh MODE [--bless] [--norm] [--user] [--es] [--list] [-j N] [files...]`, from any folder.

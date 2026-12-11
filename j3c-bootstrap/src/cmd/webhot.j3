@@ -1,0 +1,203 @@
+// `j3c run --hot --target web`: what the server of `cmd/web.j3` does besides serving. Watches the project, rebuilds the
+// site in place and says what open pages should do: reload (a new build), show an error, or take changed styles.
+// A failed build leaves the last good site, so the running page and a reload of it go on working.
+//
+// The page's side is `j3c/web/j3dev.js`. It keeps `App.hot` state over a reload as the desktop's `--hot` does.
+module j3c.cmd.webhot;
+// J3: Builds in the server's own thread: requests that come meanwhile wait, so no page ever sees half a site.
+//     Must not `use j3c.cmd.run` or `j3c.cmd.web` (they use this). Each build is a fresh `Session`, freed after it;
+//     `mem` keeps a few strings per build.
+
+use j3.hash.{ Xxh3 };
+use j3.io;
+use j3.io.path;
+use j3.memory.{ Arena, List };
+use j3.option.Option;
+use j3.result.Result;
+use j3.sys;
+use j3.text.{ Text, endsWith };
+use j3c.base.fsx;
+use j3c.base.intern.own;
+use j3c.cmd.check.{ err, failText, printFail, printWarnings };
+use j3c.cmd.gen;
+use j3c.cmd.hot.{ DEBOUNCE_MS, Debounce, Scan, Scanner, Watch, freeScan, newScanner, same };
+use j3c.cmd.stamp;
+use j3c.dist;
+use j3c.dist.web.pushJson;
+use j3c.driver;
+use j3c.driver.{ Options, Session, Stage };
+use j3c.project.manifest.Manifest;
+use j3c.toolchain;
+use j3c.toolchain.{ EmitOpts, hex16 };
+
+pub struct WebHot {
+    opts: Options;
+    root: string;
+    /// The site, `target/web`.
+    dir: string;
+    /// The site's content as a hash: a page that started from another one reloads. "" before the first good build.
+    build: string;
+    /// Why the last build failed, "" when it did not.
+    error: string;
+    /// A build is running.
+    busy: bool;
+    roots: List<string>;
+    sources: Scanner;
+    wait: Debounce;
+    /// Files with styles: as the last good build took them, and now. A page gets the ones that differ.
+    styles: Scanner;
+    styled: &Scan;
+    styleNow: &Scan;
+    mem: &Arena;
+
+    /// Sources or shipped files changed and have been still for a moment: build.
+    fn changed(this: &WebHot, now: int): bool { return this.wait.poll(this.sources.scan(this.roots.items[0..this.roots.len]), now); }
+
+    /// Styles changed since the last call.
+    fn restyled(this: &WebHot): bool {
+        let s = this.styles.scan(this.roots.items[0..1]);
+        if same(s, this.styleNow) { freeScan(s); return false; }
+        if this.styleNow != this.styled { freeScan(this.styleNow); }
+        this.styleNow = s;
+        return true;
+    }
+
+    /// Build the site again; `build` and `error` say how it went.
+    fn rebuild(this: &WebHot) {
+        let start = sys.monotonicMs();
+        this.restyled();
+        let took = this.styleNow;
+        gen.beforeBuild(this.root);
+        let s = Session.new(this.opts);
+        defer s.free();
+        match this.make(s) {
+            Result.Ok(_) {
+                this.error = "";
+                this.build = siteId(this.dir, this.mem);
+                if this.styled != took { freeScan(this.styled); }
+                this.styled = took;
+                let ms = sys.monotonicMs() - start;
+                err(Text.new(s.arena).fmt(`j3c: built in {ms / 1000}.{ms % 1000 / 100} s`).add("\n").str());
+            }
+            Result.Err(e) {
+                this.error = own(this.mem, e);
+                printFail(e, s.arena);
+                err(if this.build.len > 0 { "j3c: build failed; the page keeps the last good one\n" } else { "j3c: build failed; waiting for a fix\n" });
+            }
+        }
+    }
+
+    fn make(this: &WebHot, s: &Session): Result<bool, string> {
+        if !driver.run(s, Stage.Passes) { return Result.Err(failText(s)); }
+        printWarnings(s);
+        let m: Option<Manifest> = Option.None;
+        match s.loaded { Option.Some(p) { m = p.project; } Option.None {} }
+        match s.program { Option.Some(prog) { toolchain.preflight(prog, m, s.arena)?; } Option.None {} }
+        if !driver.run(s, Stage.Link) { return Result.Err(failText(s)); }
+        match m {
+            Option.Some(x) {
+                let mf = x;
+                dist.stageWeb(&mf, s.exe, s.arena)?;
+                this.ship(&mf, s.arena);
+            }
+            Option.None {}
+        }
+        return Result.Ok(true);
+    }
+
+    /// Watch what `[dist] include` ships.
+    fn ship(this: &WebHot, m: &Manifest, arena: &Arena) {
+        let inc = dist.include(m, arena);
+        this.sources.whole.clear();
+        for i in 0..inc.len { this.sources.whole.push(own(this.mem, path.join(m.root, inc.items[i], arena))); }
+    }
+
+    /// What a page should know, as one line of JSON (`j3dev.js` `show`).
+    fn state(this: &WebHot, mem: &Arena): string {
+        let t = Text.new(mem).add("{\"build\":");
+        pushJson(t, this.build);
+        t.add(if this.busy { ",\"busy\":true,\"error\":" } else { ",\"busy\":false,\"error\":" });
+        pushJson(t, this.error);
+        t.add(",\"styles\":[");
+        let n = 0;
+        for i in 0..this.styleNow.paths.len {
+            let p = this.styleNow.paths.items[i];
+            if hashIn(this.styled, p) == this.styleNow.hashes.items[i] { continue; }
+            if n > 0 { t.push(','); }
+            n += 1;
+            t.push('[');
+            pushJson(t, this.rel(p));
+            t.push(',');
+            pushJson(t, hex16(this.styleNow.hashes.items[i], mem));
+            t.push(']');
+        }
+        return t.add("]}").str();
+    }
+
+    /// `p` as the program names it: from the project's folder.
+    fn rel(this: &WebHot, p: string): string { return p[if endsWith(this.root, "/") { this.root.len } else { this.root.len + 1 }..p.len]; }
+
+    /// The disk path of the style file a page asks for, "" when `rel` is none.
+    fn styleFile(this: &WebHot, rel: string): string {
+        for i in 0..this.styleNow.paths.len { if this.rel(this.styleNow.paths.items[i]) == rel { return this.styleNow.paths.items[i]; } }
+        return "";
+    }
+}
+
+/// The hash of `p` in `s`, 0 when it is not there.
+fn hashIn(s: &Scan, p: string): u64 {
+    for i in 0..s.paths.len { if s.paths.items[i] == p { return s.hashes.items[i]; } }
+    return 0;
+}
+
+/// Watch project `m`, built with `opts` (`e` its options for the web), and make the first build. All of it lives in `mem`.
+pub fn start(opts: &Options, m: &Manifest, e: &EmitOpts, mem: &Arena): &WebHot {
+    stamp.forget(e, mem);
+    let roots = List<string>.new(mem);
+    roots.push(own(mem, m.root));
+    let std = sys.env("J3_STDLIB");
+    if std.len > 0 { roots.push(own(mem, std)); }
+    let src = newScanner(Watch.Sources, mem);
+    let sty = newScanner(Watch.Styles, mem);
+    let one = sty.scan(roots.items[0..1]);
+    let h = mem.new::<WebHot>(WebHot { opts: *opts, root: roots.items[0], dir: own(mem, path.dirname(e.cc.out)), build: "", error: "", busy: false,
+        roots: roots, sources: src, wait: Debounce { built: one, cur: one, since: 0, quiet: DEBOUNCE_MS }, styles: sty, styled: one, styleNow: one, mem: mem });
+    h.ship(m, mem);
+    let first = h.sources.scan(roots.items[0..roots.len]);
+    h.wait = Debounce { built: first, cur: first, since: sys.monotonicMs(), quiet: DEBOUNCE_MS };
+    h.rebuild();
+    return h;
+}
+
+/// A hash of every file in site `dir`.
+fn siteId(dir: string, mem: &Arena): string {
+    let a = Arena.create(1 << 20);
+    defer a.destroy();
+    let h = Xxh3.new();
+    hashTree(dir, &h, &a);
+    return hex16(h.finish(), mem);
+}
+
+fn hashTree(dir: string, h: &Xxh3, a: &Arena) {
+    match io.listDir(dir, a) {
+        Result.Ok(ents) {
+            // the order of a listing is the disk's: add up, do not chain
+            let sum: u64 = 0;
+            for i in 0..ents.len {
+                let one = Xxh3.new();
+                one.update(ents[i].name as []u8);
+                let p = path.join(dir, ents[i].name, a);
+                if fsx.isDir(p) {
+                    hashTree(p, &one, a);
+                } else {
+                    let file = Arena.create(1 << 16);
+                    match io.readFile(p, &file) { Result.Ok(b) { one.update(b); } Result.Err(_) {} }
+                    file.destroy();
+                }
+                sum = sum ^ one.finish();
+            }
+            h.update(hex16(sum, a) as []u8);
+        }
+        Result.Err(_) {}
+    }
+}

@@ -501,7 +501,7 @@ a plain `j3c run` streams nothing until exit and has no watcher to maintain; the
 with `.j3s` scripts, whose own watcher swaps script edits live. A program with its own main loop (no `App.run`) calls
 `app.hotPoll()` each frame and leaves when it is true, saving to `app.hotStatePath()`; otherwise it is killed 3 s after a
 rebuild. Watched: the project folder (not target/, .git, hidden folders), plus `J3_STDLIB` if set. Ctrl+C or SIGTERM
-stops j3c and the program. CSS warnings print at startup as `warning: file:line:col: message`.
+stops j3c and the program. In a browser: `j3c run --hot --target web` (`j3c doc web`). CSS warnings print at startup as `warning: file:line:col: message`.
 
 Test and debug without a window (agents never open one): `j3c doc testing`. In short:
 `j3c run --frames 30 --screenshot shot.png --headless`, then read the PNG; goldens are
